@@ -153,8 +153,24 @@ async def run_scan_cycle():
 
         def _progress(checked, total, res):
             STATE["total_tested"] = checked
+            if res:
+                res["outbound"] = build_outbound(res)
+                k = _proxy_sharding_key(res)
+                # Stream in real-time into pool
+                if not any(_proxy_sharding_key(x) == k for x in WORKING_POOL):
+                    WORKING_POOL.append(res)
+                    WORKING_POOL.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+                    if len(WORKING_POOL) > MAX_POOL_SIZE:
+                        WORKING_POOL.pop()
+                    
+                    c = res.get("country", "??")
+                    g = res.get("clean_grade", "C")
+                    STATE["country_counts"][c] = STATE["country_counts"].get(c, 0) + 1
+                    STATE["grade_counts"][g] = STATE["grade_counts"].get(g, 0) + 1
+                    STATE["active_pool_count"] = len(WORKING_POOL)
+
             if checked % 25 == 0 or checked == total:
-                _log(f"Testing progress: {checked}/{total} checked.")
+                _log(f"Testing progress: {checked}/{total} checked. (Pool: {len(WORKING_POOL)} clean nodes)")
 
         tested_results = await test_batch(
             sharded_proxies,
@@ -165,6 +181,7 @@ async def run_scan_cycle():
             clean_check=CLEAN_CHECK,
             min_score=MIN_SCORE,
             on_progress=_progress,
+            max_results=MAX_POOL_SIZE,
         )
 
         _log(f"Testing finished! Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}.")
