@@ -130,12 +130,15 @@ class ClientApp:
         min_score: int = 50,
         country: str = "ALL",
         resi_only: bool = False,
+        auto_failover: bool = True,
     ):
         self.worker_urls = worker_urls
         self.port = port
         self.min_score = min_score
         self.country = country.upper()
         self.resi_only = resi_only
+        self.auto_failover = auto_failover
+        self.consecutive_fails = 0
         self.pool: List[Dict[str, Any]] = []
         self.pool_idx = 0
         self.active_sb: Optional[SingBoxProcess] = None
@@ -266,7 +269,9 @@ class ClientApp:
         print(f"  🏢 ISP / ASN          : {isp}")
         print(f"  ⚡ Latency            : {lat} ms  |  Protocol: {ptype} ({sec})")
         mode_tag = "🏠 RESIDENTIAL ONLY (Grade A)" if self.resi_only else f"MinScore: {self.min_score}"
+        failover_str = "🟢 Aktif (3x toleransi)" if self.auto_failover else "🔴 Nonaktif (IP Terkunci)"
         print(f"  📊 Pool Position      : [{self.pool_idx + 1}/{len(self.pool)}] (Filter: {self.country}, Mode: {mode_tag})")
+        print(f"  🔄 Auto-Failover      : {failover_str}")
         print("-" * 70)
 
         print("  ☁️ Cloud Worker Fleet Status:")
@@ -276,23 +281,33 @@ class ClientApp:
         print("-" * 70)
 
         print("  ⌨️ Commands: [N] Next Proxy  |  [B] Blacklist & Next  |  [R] Reload Pool")
-        print("               [S] Toggle Resi Only     |  [C] Filter Country   |  [Q] Quit")
+        print("               [S] Toggle Resi Only     |  [A] Toggle Auto-Failover")
+        print("               [C] Filter Country       |  [Q] Quit")
         print("=" * 70)
         print("Press hotkey: ", end="", flush=True)
 
     async def health_monitor_loop(self):
-        """Background heartbeat checking if active proxy is alive. Auto-recovers if dead."""
+        """Background heartbeat checking if active proxy is alive. Auto-recovers if dead (3 consecutive fails)."""
         await asyncio.sleep(15)
         while self.running:
             try:
+                if not self.auto_failover:
+                    await asyncio.sleep(20)
+                    continue
+
                 if self.active_proxy and self.active_sb and self.active_sb.is_running():
-                    alive, lat = await check_liveness_socks(self.port, timeout=3.0)
-                    if not alive:
-                        # Auto-failover
-                        self.next_proxy()
+                    alive, lat = await check_liveness_socks(self.port, timeout=5.0)
+                    if alive:
+                        self.consecutive_fails = 0
+                    else:
+                        self.consecutive_fails += 1
+                        if self.consecutive_fails >= 3:
+                            self.consecutive_fails = 0
+                            self.next_proxy()
+                            self.render_dashboard(alert="⚠️ Proxy terputus 3x berturut-turut! Otomatis dialihkan ke node cadangan.")
             except Exception:
                 pass
-            await asyncio.sleep(25)
+            await asyncio.sleep(20)
 
     async def input_loop(self):
         """Non-blocking keyboard command handler."""
@@ -315,6 +330,11 @@ class ClientApp:
                 await self.refresh_pool()
                 self.start_active_proxy()
                 self.render_dashboard(alert=f"Mode switched to: {mode_name}")
+            elif cmd == "A":
+                self.auto_failover = not self.auto_failover
+                self.consecutive_fails = 0
+                stat = "🟢 AKTIF (3x toleransi)" if self.auto_failover else "🔴 NONAKTIF (IP Terkunci Statis)"
+                self.render_dashboard(alert=f"Auto-Failover diubah ke: {stat}")
             elif cmd == "R":
                 print("\n[INFO] Refreshing proxy pool from Railway workers...")
                 await self.refresh_pool()
@@ -367,6 +387,7 @@ def main():
     parser.add_argument("--country", default="ALL", help="Target country filter (HK, SG, JP, ID, or ALL)")
     parser.add_argument("--min-score", type=int, default=50, help="CleanIP minimum purity score (default: 50)")
     parser.add_argument("--resi", action="store_true", help="Filter Residential / Mobile IPs only (CleanIP Grade A)")
+    parser.add_argument("--no-auto-failover", action="store_true", help="Disable automatic proxy rotation when dead (keep IP strictly locked)")
     args = parser.parse_args()
 
     worker_urls = load_worker_urls(args.workers)
@@ -396,6 +417,7 @@ def main():
         min_score=args.min_score,
         country=args.country,
         resi_only=args.resi,
+        auto_failover=not args.no_auto_failover,
     )
     asyncio.run(app.run())
 
