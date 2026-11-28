@@ -192,8 +192,10 @@ class ClientApp:
         if self.active_sb:
             self.active_sb.stop()
             self.active_sb = None
+            time.sleep(0.12)
 
         kill_port(self.port)
+        time.sleep(0.05)
         config = build_singbox_config(proxy, socks_port=self.port)
         if not config:
             return False
@@ -208,19 +210,29 @@ class ClientApp:
     def next_proxy(self):
         """Advances to next proxy in pool and connects."""
         if not self.pool:
+            self.render_dashboard(alert="⚠️ Pool kosong! Tekan 'R' untuk reload dari Railway.")
             return
+
+        if len(self.pool) <= 1:
+            self.render_dashboard(alert=f"⚠️ Hanya ada 1 proxy di dalam pool! IP: {self.pool[0].get('exit_ip')}. Tekan 'R' untuk refresh.")
+            return
+
         self.pool_idx = (self.pool_idx + 1) % len(self.pool)
         self.start_active_proxy()
-        self.render_dashboard()
+        new_p = self.active_proxy or {}
+        new_ip = new_p.get("exit_ip", "Detecting...")
+        cc = new_p.get("country", "")
+        self.render_dashboard(alert=f"➡️ Berpindah ke Proxy #{self.pool_idx + 1}/{len(self.pool)}: {new_ip} ({cc})")
 
     def blacklist_current(self):
         """Blacklists the active proxy and switches immediately to the next."""
+        old_ip = "Unknown"
         if self.active_proxy:
+            old_ip = self.active_proxy.get("exit_ip", "Unknown")
             k = _proxy_key(self.active_proxy)
-            ip = self.active_proxy.get("exit_ip", "")
             self.bl_keys.add(k)
-            if ip:
-                self.bl_ips.add(ip)
+            if old_ip and old_ip != "Unknown":
+                self.bl_ips.add(old_ip)
             save_blacklist(self.bl_keys, self.bl_ips)
 
         if self.pool and self.pool_idx < len(self.pool):
@@ -228,8 +240,15 @@ class ClientApp:
             if self.pool_idx >= len(self.pool):
                 self.pool_idx = 0
 
+        if not self.pool:
+            self.render_dashboard(alert=f"🚫 {old_ip} diblacklist! Semua proxy habis. Tekan 'R' untuk ambil yang baru.")
+            return
+
         self.start_active_proxy()
-        self.render_dashboard(alert="⚠️ Current proxy blacklisted & rotated!")
+        new_p = self.active_proxy or {}
+        new_ip = new_p.get("exit_ip", "Detecting...")
+        cc = new_p.get("country", "")
+        self.render_dashboard(alert=f"🚫 {old_ip} diblacklist permanen! Berganti ke #{self.pool_idx + 1}/{len(self.pool)}: {new_ip} ({cc})")
 
     def render_dashboard(self, alert: str = ""):
         """Renders clear, aesthetic terminal UI for Aegis Browser."""
@@ -310,15 +329,26 @@ class ClientApp:
             await asyncio.sleep(20)
 
     async def input_loop(self):
-        """Non-blocking keyboard command handler."""
+        """Non-blocking keyboard command handler with instant keypress on Windows."""
         loop = asyncio.get_event_loop()
+
+        def _get_key_press():
+            if os.name == "nt":
+                import msvcrt
+                while True:
+                    ch = msvcrt.getwch()
+                    if ch in ("\r", "\n"):
+                        return "N"  # Enter key advances to Next proxy
+                    if ch in ("\x03", "\x1a"):  # Ctrl+C or Ctrl+Z
+                        return "Q"
+                    if ch.strip():
+                        return ch.strip().upper()
+            else:
+                line = sys.stdin.readline()
+                return line.strip().upper()
+
         while self.running:
-            # Read 1 character or line
-            try:
-                line = await loop.run_in_executor(None, sys.stdin.readline)
-            except Exception:
-                break
-            cmd = line.strip().upper()
+            cmd = await loop.run_in_executor(None, _get_key_press)
             if cmd in ("N", ""):
                 self.next_proxy()
             elif cmd == "B":
@@ -339,7 +369,7 @@ class ClientApp:
                 print("\n[INFO] Refreshing proxy pool from Railway workers...")
                 await self.refresh_pool()
                 self.start_active_proxy()
-                self.render_dashboard(alert="Pool refreshed from Railway workers!")
+                self.render_dashboard(alert=f"Pool refreshed from Railway! Total: {len(self.pool)} clean proxies.")
             elif cmd == "C":
                 print("\nEnter Country Filter (HK, SG, JP, ID, US, ALL): ", end="", flush=True)
                 new_c = (await loop.run_in_executor(None, sys.stdin.readline)).strip().upper()

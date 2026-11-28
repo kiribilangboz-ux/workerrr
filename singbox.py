@@ -146,7 +146,7 @@ def build_outbound(proxy: Dict[str, Any], tag: str = "proxy") -> Optional[Dict]:
 
 def build_singbox_config(proxy: Dict[str, Any], socks_port: int = 10800) -> Optional[Dict]:
     """Build full sing-box config JSON dict."""
-    outbound = build_outbound(proxy, tag="proxy")
+    outbound = proxy.get("outbound") or build_outbound(proxy, tag="proxy")
     if not outbound:
         return None
     return {
