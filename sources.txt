@@ -1,10 +1,103 @@
 # ==============================================================
-# Custom Subscription Sources for gt-rotator
+# 🚀 High-Frequency Auto-Updating Sources for vless2socks Fleet
+# Updated: 2026 (Auto-Refreshed via GitHub Actions Every 15m - 2h)
 # ==============================================================
-# Paste any raw GitHub or subscription URLs here (1 per line).
-# The scraper will automatically include them during scans.
-#
-# Examples:
-# https://raw.githubusercontent.com/example/v2ray/main/sub.txt
-# https://sub.example.com/api/v1/client/subscribe?token=...
-# ==============================================================
+
+# ── [1] Hourly VLESS & Reality Auto-Tested Top Tiers ──────────
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vless.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/trojan.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub1.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub2.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub3.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub4.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub5.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub6.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub7.txt
+https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub8.txt
+
+# ── [2] 0xRadikal Tested Top-Speed Proxies ────────────────────
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/fast/configs.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Splitted-By-Protocol/vless.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Splitted-By-Protocol/trojan.txt
+
+# ── [3] MatinGhanbari Hourly Super-Sub ────────────────────────
+https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt
+https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/vless.txt
+https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/trojan.txt
+
+# ── [4] Dedicated Hong Kong (HK) Feeds ────────────────────────
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/HK.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Hong_Kong.txt
+https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/country/HK.txt
+https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Hong_Kong.txt
+https://raw.githubusercontent.com/miladtahanian/V2RayScrapeByCountry/main/Countries/Hong_Kong.txt
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/locations/HK
+https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Country/HK.txt
+https://raw.githubusercontent.com/EEvanescence/4Diana/main/By-country/HK.txt
+https://raw.githubusercontent.com/onlyactions/proxy-scanner/main/subs/by-country/HK.txt
+https://raw.githubusercontent.com/NiREvil/vless/main/sub/country_proxies/HK.txt
+https://raw.githubusercontent.com/Idolvpn/Automate-V2ray-Config-Collector/main/configs/country_HK.txt
+
+# ── [5] Dedicated Singapore (SG) Feeds ────────────────────────
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/SG.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Singapore.txt
+https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/country/SG.txt
+https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Singapore.txt
+https://raw.githubusercontent.com/miladtahanian/V2RayScrapeByCountry/main/Countries/Singapore.txt
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/locations/SG
+https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Country/SG.txt
+https://raw.githubusercontent.com/EEvanescence/4Diana/main/By-country/SG.txt
+https://raw.githubusercontent.com/onlyactions/proxy-scanner/main/subs/by-country/SG.txt
+https://raw.githubusercontent.com/NiREvil/vless/main/sub/country_proxies/SG.txt
+https://raw.githubusercontent.com/Idolvpn/Automate-V2ray-Config-Collector/main/configs/country_SG.txt
+
+# ── [6] Dedicated Japan (JP) Feeds ────────────────────────────
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/JP.txt
+https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/Countries/Japan.txt
+https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/country/JP.txt
+https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Japan.txt
+https://raw.githubusercontent.com/miladtahanian/V2RayScrapeByCountry/main/Countries/Japan.txt
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/locations/JP
+https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Country/JP.txt
+https://raw.githubusercontent.com/EEvanescence/4Diana/main/By-country/JP.txt
+https://raw.githubusercontent.com/NiREvil/vless/main/sub/country_proxies/JP.txt
+
+# ── [7] Dedicated Indonesia (ID) Feeds ────────────────────────
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/ID.txt
+https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/country/ID.txt
+https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Indonesia.txt
+https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Country/ID.txt
+https://raw.githubusercontent.com/EEvanescence/4Diana/main/By-country/ID.txt
+https://raw.githubusercontent.com/onlyactions/proxy-scanner/main/subs/by-country/ID.txt
+https://raw.githubusercontent.com/NiREvil/vless/main/sub/country_proxies/ID.txt
+
+# ── [8] High-Volume Aggregators (Reality / VLESS / Trojan) ────
+https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/main/sub.txt
+https://raw.githubusercontent.com/kasesm/Free-Config/main/vless_raw.txt
+https://raw.githubusercontent.com/kasesm/Free-Config/main/trojan_raw.txt
+https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt
+https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/trojan.txt
+https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt
+https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/vless
+https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/trojan
+https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/vmess
+https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/sub/merged
+https://raw.githubusercontent.com/LalatinaHub/Mineral/master/result/nodes
+https://raw.githubusercontent.com/Pawdroid/Free-servers/main/sub
+https://raw.githubusercontent.com/vveg26/get_v2ray/main/dist/vless.txt
+https://raw.githubusercontent.com/vveg26/get_v2ray/main/dist/trojan.txt
+https://raw.githubusercontent.com/Leon406/SubCrawler/main/sub/share/vless
+https://raw.githubusercontent.com/yitong2333/proxy-minging/main/v2ray.txt
+https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
+https://raw.githubusercontent.com/peasoft/NoMoreWalls/master/list.txt
+https://raw.githubusercontent.com/freefq/free/master/v2
+https://raw.githubusercontent.com/ts-sf/fly/main/v2
+https://raw.githubusercontent.com/mheidari98/.proxy/main/vless
+https://raw.githubusercontent.com/mheidari98/.proxy/main/trojan
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/xray/vless
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/xray/trojan
+https://raw.githubusercontent.com/itsyebekhe/PSG/main/subscriptions/xray/reality
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/best.txt
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/vless.txt
+https://raw.githubusercontent.com/shabane/kamaji/master/hub/trojan.txt
