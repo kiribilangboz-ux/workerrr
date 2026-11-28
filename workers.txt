@@ -1,0 +1,9 @@
+# ==============================================================
+# Railway Cloud Worker URLs for vless2socks Client
+# ==============================================================
+# Paste your Railway worker domain(s) here (one URL per line).
+#
+# Examples:
+# https://vless2socks-worker-1.up.railway.app
+# https://vless2socks-worker-2.up.railway.app
+# ==============================================================

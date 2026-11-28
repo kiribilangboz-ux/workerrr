@@ -1,0 +1,12 @@
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.git
+.github
+*.exe
+scratch
+gt_pool.json
+pool.json
+blacklist.json
+*.bak

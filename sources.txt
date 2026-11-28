@@ -1,0 +1,10 @@
+# ==============================================================
+# Custom Subscription Sources for gt-rotator
+# ==============================================================
+# Paste any raw GitHub or subscription URLs here (1 per line).
+# The scraper will automatically include them during scans.
+#
+# Examples:
+# https://raw.githubusercontent.com/example/v2ray/main/sub.txt
+# https://sub.example.com/api/v1/client/subscribe?token=...
+# ==============================================================

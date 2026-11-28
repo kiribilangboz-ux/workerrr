@@ -1,0 +1,521 @@
+"""
+worker.py - Distributed Cloud Worker for vless2socks (Railway / Docker / VPS).
+Scrapes public subscriptions, dynamically synchronizes remote sources from GitHub/Gist,
+deterministically shards testing across multiple workers (anti-duplication guarantee),
+and serves a verified proxy pool via REST API for client laptops (Aegis Browser).
+"""
+import os
+import sys
+import json
+import time
+import asyncio
+import hashlib
+from typing import List, Dict, Any, Optional
+from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
+
+# Core modules
+from scraper import get_all_sources, fetch_source, fetch_remote_sources_list, HEADERS, SOURCES_FILE
+from parser import parse_subscription
+from singbox import build_outbound, build_singbox_config, SingBoxProcess, find_singbox, check_liveness_socks
+from tester import test_batch, _proxy_key
+
+# ── Environment & Config ─────────────────────────────────────────────────────
+WORKER_ID = int(os.environ.get("WORKER_ID", "0"))
+TOTAL_WORKERS = int(os.environ.get("TOTAL_WORKERS", "1"))
+SOURCE_URL = os.environ.get("SOURCE_URL", "").strip()
+TARGET_REGIONS_RAW = os.environ.get("TARGET_REGIONS", "HK,SG,JP,ID").strip().upper()
+TARGET_REGIONS = None if TARGET_REGIONS_RAW in ("ALL", "*", "") else [r.strip() for r in TARGET_REGIONS_RAW.split(",") if r.strip()]
+MIN_SCORE = int(os.environ.get("MIN_SCORE", "50"))
+PORT = int(os.environ.get("PORT", "8080"))
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "25"))
+SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "300"))      # 5 minutes
+VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL", "60"))   # 1 minute
+MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "150"))
+CLEAN_CHECK = os.environ.get("CLEAN_CHECK", "true").lower() in ("true", "1", "yes")
+
+# ── Global State ─────────────────────────────────────────────────────────────
+WORKING_POOL: List[Dict[str, Any]] = []
+POOL_LOCK = asyncio.Lock()
+SCAN_LOCK = asyncio.Lock()
+
+STATE = {
+    "worker_id": WORKER_ID,
+    "total_workers": TOTAL_WORKERS,
+    "status": "starting",
+    "uptime_start": time.time(),
+    "last_scan_time": 0,
+    "last_scan_duration": 0,
+    "last_verify_time": 0,
+    "remote_sources_count": 0,
+    "assigned_sources_count": 0,
+    "total_scraped": 0,
+    "total_sharded": 0,
+    "total_tested": 0,
+    "active_pool_count": 0,
+    "country_counts": {},
+    "grade_counts": {},
+    "last_log": "Worker starting...",
+}
+
+
+def _log(msg: str):
+    timestamp = time.strftime("[%Y-%m-%d %H:%M:%S]")
+    line = f"{timestamp} [Worker #{WORKER_ID}/{TOTAL_WORKERS}] {msg}"
+    print(line, flush=True)
+    STATE["last_log"] = msg
+
+
+def _proxy_sharding_key(p: Dict[str, Any]) -> str:
+    return f"{p.get('server','')}:{p.get('server_port',0)}:{p.get('uuid', p.get('password',''))}"
+
+
+def _belongs_to_worker(p: Dict[str, Any], worker_id: int, total_workers: int) -> bool:
+    """Deterministic hash modulo sharding: strictly prevents duplicate testing."""
+    if total_workers <= 1:
+        return True
+    key = _proxy_sharding_key(p)
+    h = int(hashlib.md5(key.encode("utf-8")).hexdigest(), 16)
+    return (h % total_workers) == worker_id
+
+
+# ── Background Scan Loop ─────────────────────────────────────────────────────
+async def run_scan_cycle():
+    """Executes one full scrape-shard-test cycle."""
+    if SCAN_LOCK.locked():
+        _log("Scan cycle already in progress, skipping duplicate trigger.")
+        return
+
+    async with SCAN_LOCK:
+        STATE["status"] = "scanning"
+        t0 = time.time()
+        _log("Starting scan cycle...")
+
+        # 1. Fetch live remote sources from GitHub/Gist if SOURCE_URL configured
+        remote_sources = []
+        if SOURCE_URL:
+            _log(f"Syncing live sources from remote URL: {SOURCE_URL}")
+            async with ClientSession(headers=HEADERS) as session:
+                remote_sources = await fetch_remote_sources_list(session, SOURCE_URL)
+            STATE["remote_sources_count"] = len(remote_sources)
+            _log(f"Remote sync fetched {len(remote_sources)} custom source URLs.")
+
+        # 2. Gather all sources (built-in + local sources.txt + remote live sources)
+        all_sources = get_all_sources(extra_urls=remote_sources)
+        sorted_sources = sorted(list(set(all_sources)))
+
+        # 3. Feed Sharding: distribute feed URLs evenly across workers
+        if TOTAL_WORKERS > 1:
+            my_sources = [u for idx, u in enumerate(sorted_sources) if (idx % TOTAL_WORKERS) == WORKER_ID]
+        else:
+            my_sources = sorted_sources
+
+        STATE["assigned_sources_count"] = len(my_sources)
+        _log(f"Assigned {len(my_sources)} of {len(sorted_sources)} total subscription feeds.")
+
+        # 4. Scrape assigned feeds
+        connector = TCPConnector(ssl=False, limit=35)
+        async with ClientSession(headers=HEADERS, connector=connector) as session:
+            tasks = [fetch_source(session, url) for url in my_sources]
+            results_list = await asyncio.gather(*tasks, return_exceptions=True)
+
+        scraped_proxies = []
+        seen = set()
+        for res in results_list:
+            if isinstance(res, list):
+                for p in res:
+                    k = _proxy_sharding_key(p)
+                    if k not in seen and p.get("server"):
+                        seen.add(k)
+                        scraped_proxies.append(p)
+
+        STATE["total_scraped"] = len(scraped_proxies)
+        _log(f"Scraped {len(scraped_proxies)} unique candidate proxies from feeds.")
+
+        # 5. Config-level Sharding (mathematical guarantee against duplicate tests)
+        sharded_proxies = [p for p in scraped_proxies if _belongs_to_worker(p, WORKER_ID, TOTAL_WORKERS)]
+        STATE["total_sharded"] = len(sharded_proxies)
+        _log(f"Assigned {len(sharded_proxies)} proxies for testing (hash % {TOTAL_WORKERS} == {WORKER_ID}).")
+
+        if not sharded_proxies:
+            _log("No proxies assigned to this worker in current cycle.")
+            STATE["status"] = "idle"
+            return
+
+        # 6. Test Batch with sing-box (CleanIP Score >= MIN_SCORE, Google 204 OK)
+        STATE["status"] = "testing"
+        singbox_bin = find_singbox()
+        if not singbox_bin:
+            _log("CRITICAL ERROR: sing-box binary not found! Testing aborted.")
+            STATE["status"] = "error"
+            return
+
+        _log(f"Testing batch of {len(sharded_proxies)} proxies with concurrency {CONCURRENCY}...")
+
+        def _progress(checked, total, res):
+            STATE["total_tested"] = checked
+            if checked % 25 == 0 or checked == total:
+                _log(f"Testing progress: {checked}/{total} checked.")
+
+        tested_results = await test_batch(
+            sharded_proxies,
+            target_regions=TARGET_REGIONS,
+            concurrency=CONCURRENCY,
+            timeout=4.0,
+            max_latency=1000,
+            clean_check=CLEAN_CHECK,
+            min_score=MIN_SCORE,
+            on_progress=_progress,
+        )
+
+        _log(f"Testing finished! Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}.")
+
+        # 7. Attach outbound sing-box JSON blocks for instant client use
+        for item in tested_results:
+            item["outbound"] = build_outbound(item)
+
+        # 8. Merge into working pool and sort (highest CleanIP score desc, lowest latency asc)
+        async with POOL_LOCK:
+            existing_map = {_proxy_sharding_key(p): p for p in WORKING_POOL}
+            for p in tested_results:
+                existing_map[_proxy_sharding_key(p)] = p
+
+            # Sort best first
+            merged = list(existing_map.values())
+            merged.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+            WORKING_POOL.clear()
+            WORKING_POOL.extend(merged[:MAX_POOL_SIZE])
+
+            # Update stats
+            cc_map = {}
+            grade_map = {}
+            for p in WORKING_POOL:
+                c = p.get("country", "??")
+                g = p.get("clean_grade", "C")
+                cc_map[c] = cc_map.get(c, 0) + 1
+                grade_map[g] = grade_map.get(g, 0) + 1
+
+            STATE["active_pool_count"] = len(WORKING_POOL)
+            STATE["country_counts"] = cc_map
+            STATE["grade_counts"] = grade_map
+
+            # Save snapshot to pool.json
+            try:
+                with open("pool.json", "w", encoding="utf-8") as f:
+                    json.dump(WORKING_POOL, f, indent=2)
+            except Exception:
+                pass
+
+        duration = round(time.time() - t0, 1)
+        STATE["last_scan_time"] = time.time()
+        STATE["last_scan_duration"] = duration
+        STATE["status"] = "idle"
+        _log(f"Scan cycle complete in {duration}s! Pool size: {len(WORKING_POOL)} active clean proxies.")
+
+
+async def scan_worker_loop():
+    """Background runner for periodic scanning."""
+    await asyncio.sleep(1)  # brief startup delay
+    while True:
+        try:
+            await run_scan_cycle()
+        except Exception as e:
+            _log(f"Scan loop error: {e}")
+            STATE["status"] = "idle"
+        await asyncio.sleep(SCAN_INTERVAL)
+
+
+# ── Background Verify Loop ───────────────────────────────────────────────────
+async def run_verify_cycle():
+    """Fast healthcheck on current pool proxies to prune dead nodes."""
+    if not WORKING_POOL:
+        return
+
+    singbox_bin = find_singbox()
+    if not singbox_bin:
+        return
+
+    async with POOL_LOCK:
+        candidates = list(WORKING_POOL)
+
+    alive = []
+    # Test up to 15 concurrent liveness checks
+    sem = asyncio.Semaphore(15)
+
+    async def _probe(p, port_idx):
+        async with sem:
+            test_port = 11900 + (port_idx % 200)
+            cfg = build_singbox_config(p, socks_port=test_port)
+            if not cfg:
+                return None
+            sb = SingBoxProcess(singbox_bin)
+            try:
+                if not sb.start(cfg, test_port):
+                    return None
+                await asyncio.sleep(0.04)
+                probe_url = "http://www.google.com/generate_204" if CLEAN_CHECK else "http://cp.cloudflare.com/generate_204"
+                is_alive, lat = await check_liveness_socks(test_port, url=probe_url, timeout=2.5)
+                if is_alive:
+                    p["latency"] = lat
+                    p["tested_at"] = time.time()
+                    return p
+                return None
+            finally:
+                sb.stop()
+
+    tasks = [_probe(p, idx) for idx, p in enumerate(candidates)]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for r in results:
+        if isinstance(r, dict) and r.get("server"):
+            alive.append(r)
+
+    alive.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+
+    async with POOL_LOCK:
+        pruned = len(WORKING_POOL) - len(alive)
+        WORKING_POOL.clear()
+        WORKING_POOL.extend(alive)
+        STATE["active_pool_count"] = len(WORKING_POOL)
+        if pruned > 0:
+            _log(f"Pool verification: pruned {pruned} stale proxies. {len(WORKING_POOL)} active remaining.")
+
+
+async def verify_worker_loop():
+    """Background runner for quick pool verification."""
+    await asyncio.sleep(120)  # let first scan finish
+    while True:
+        try:
+            STATE["last_verify_time"] = time.time()
+            await run_verify_cycle()
+        except Exception as e:
+            _log(f"Verify loop error: {e}")
+        await asyncio.sleep(VERIFY_INTERVAL)
+
+
+# ── Web API Routes ───────────────────────────────────────────────────────────
+routes = web.RouteTableDef()
+
+
+@routes.get("/health")
+async def health_handler(request: web.Request):
+    return web.json_response({
+        "status": "ok",
+        "worker_id": WORKER_ID,
+        "total_workers": TOTAL_WORKERS,
+        "pool_size": len(WORKING_POOL),
+        "state": STATE["status"],
+    })
+
+
+@routes.get("/pool")
+async def pool_handler(request: web.Request):
+    """Returns vetted proxies in JSON. Supports ?country=HK and ?min_score=60 query filters."""
+    country = request.query.get("country", "").strip().upper()
+    min_sc = int(request.query.get("min_score", "0"))
+
+    async with POOL_LOCK:
+        pool_copy = list(WORKING_POOL)
+
+    filtered = pool_copy
+    if country and country != "ALL":
+        filtered = [p for p in filtered if p.get("country", "").upper() == country]
+    if min_sc > 0:
+        filtered = [p for p in filtered if p.get("clean_score", 0) >= min_sc]
+
+    return web.json_response({
+        "worker_id": WORKER_ID,
+        "total_workers": TOTAL_WORKERS,
+        "count": len(filtered),
+        "proxies": filtered,
+    })
+
+
+@routes.get("/next")
+async def next_handler(request: web.Request):
+    """Returns 1 best working proxy matching optional country filter."""
+    country = request.query.get("country", "").strip().upper()
+    async with POOL_LOCK:
+        pool_copy = list(WORKING_POOL)
+
+    filtered = pool_copy
+    if country and country != "ALL":
+        filtered = [p for p in filtered if p.get("country", "").upper() == country]
+
+    if not filtered:
+        return web.json_response({"error": "No proxies available in pool"}, status=404)
+
+    return web.json_response(filtered[0])
+
+
+@routes.get("/sub")
+async def sub_handler(request: web.Request):
+    """Returns base64 encoded subscription format for Clash/v2rayN/Shadowrocket."""
+    import base64
+    async with POOL_LOCK:
+        pool_copy = list(WORKING_POOL)
+
+    uris = [p.get("raw_uri", "") for p in pool_copy if p.get("raw_uri")]
+    content = "\n".join(uris)
+    b64 = base64.b64encode(content.encode("utf-8")).decode("utf-8")
+    return web.Response(text=b64, content_type="text/plain", charset="utf-8")
+
+
+@routes.get("/stats")
+async def stats_handler(request: web.Request):
+    uptime_sec = int(time.time() - STATE["uptime_start"])
+    return web.json_response({
+        **STATE,
+        "uptime_human": f"{uptime_sec // 3600}h {(uptime_sec % 3600) // 60}m {uptime_sec % 60}s",
+    })
+
+
+@routes.post("/scan")
+async def trigger_scan_handler(request: web.Request):
+    if SCAN_LOCK.locked():
+        return web.json_response({"status": "busy", "message": "Scan already running"}, status=409)
+    asyncio.create_task(run_scan_cycle())
+    return web.json_response({"status": "accepted", "message": "Scan cycle triggered"})
+
+
+@routes.get("/")
+async def index_handler(request: web.Request):
+    """HTML Status Dashboard."""
+    uptime_sec = int(time.time() - STATE["uptime_start"])
+    uptime_str = f"{uptime_sec // 3600}h {(uptime_sec % 3600) // 60}m {uptime_sec % 60}s"
+    
+    country_badges = "".join(
+        f'<span class="badge country">{c}: {cnt}</span>'
+        for c, cnt in sorted(STATE["country_counts"].items(), key=lambda x: -x[1])
+    ) or '<span class="text-muted">None yet</span>'
+
+    grade_badges = "".join(
+        f'<span class="badge grade">{g}: {cnt}</span>'
+        for g, cnt in sorted(STATE["grade_counts"].items())
+    ) or '<span class="text-muted">None yet</span>'
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>vless2socks Cloud Worker #{WORKER_ID}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f172a; color: #f8fafc; margin: 0; padding: 24px;
+    }}
+    .container {{ max-width: 900px; margin: 0 auto; }}
+    .header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 16px; margin-bottom: 24px; }}
+    .title {{ font-size: 24px; font-weight: bold; color: #38bdf8; margin: 0; }}
+    .status-pill {{
+      padding: 6px 14px; border-radius: 9999px; font-weight: bold; font-size: 13px;
+      background: #0284c7; color: #ffffff; text-transform: uppercase;
+    }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px; }}
+    .card {{ background: #1e293b; border-radius: 12px; padding: 18px; border: 1px solid #334155; }}
+    .card-label {{ font-size: 13px; color: #94a3b8; text-transform: uppercase; margin-bottom: 6px; }}
+    .card-val {{ font-size: 26px; font-weight: bold; color: #f1f5f9; }}
+    .badge {{ display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: bold; margin: 2px 4px 2px 0; }}
+    .badge.country {{ background: #0369a1; color: #e0f2fe; }}
+    .badge.grade {{ background: #047857; color: #d1fae5; }}
+    .text-muted {{ color: #64748b; font-style: italic; }}
+    .links a {{
+      display: inline-block; margin-right: 12px; color: #38bdf8; text-decoration: none; font-weight: 500;
+      background: #1e293b; padding: 8px 14px; border-radius: 8px; border: 1px solid #334155;
+    }}
+    .links a:hover {{ background: #334155; }}
+    .log-box {{
+      background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 12px;
+      font-family: monospace; font-size: 13px; color: #a5f3fc; overflow-x: auto;
+    }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1 class="title">vless2socks Cloud Worker #{WORKER_ID}</h1>
+        <div style="font-size: 13px; color: #94a3b8; margin-top: 4px;">
+          Distributed Fleet: Worker {WORKER_ID} of {TOTAL_WORKERS} | Anti-Duplication Active
+        </div>
+      </div>
+      <div class="status-pill">{STATE["status"]}</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-label">Active Pool</div>
+        <div class="card-val" style="color: #4ade80;">{STATE["active_pool_count"]}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">CleanIP Filter</div>
+        <div class="card-val">Score &ge; {MIN_SCORE}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Target Regions</div>
+        <div class="card-val" style="font-size: 18px; margin-top: 4px;">{TARGET_REGIONS_RAW}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Uptime</div>
+        <div class="card-val" style="font-size: 18px; margin-top: 4px;">{uptime_str}</div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card" style="grid-column: span 2;">
+        <div class="card-label">Countries in Active Pool</div>
+        <div style="margin-top: 8px;">{country_badges}</div>
+      </div>
+      <div class="card" style="grid-column: span 2;">
+        <div class="card-label">CleanIP Quality Grades</div>
+        <div style="margin-top: 8px;">{grade_badges}</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom: 24px;">
+      <div class="card-label">API Endpoints for Aegis Browser & Laptop Client</div>
+      <div class="links" style="margin-top: 10px;">
+        <a href="/pool" target="_blank">/pool (JSON Pool)</a>
+        <a href="/next" target="_blank">/next (Best Proxy)</a>
+        <a href="/sub" target="_blank">/sub (Raw Subscription)</a>
+        <a href="/stats" target="_blank">/stats (Metrics)</a>
+        <a href="/health" target="_blank">/health (Healthcheck)</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-label">Latest Worker Activity</div>
+      <div class="log-box">{STATE["last_log"]}</div>
+    </div>
+  </div>
+</body>
+</html>
+"""
+    return web.Response(text=html, content_type="text/html", charset="utf-8")
+
+
+# ── Application Factory & Startup ────────────────────────────────────────────
+async def on_startup(app: web.Application):
+    _log(f"Worker initialized on port {PORT}. Sing-box: {find_singbox()}")
+    app["scan_task"] = asyncio.create_task(scan_worker_loop())
+    app["verify_task"] = asyncio.create_task(verify_worker_loop())
+
+
+async def on_cleanup(app: web.Application):
+    _log("Worker shutting down...")
+    app["scan_task"].cancel()
+    app["verify_task"].cancel()
+
+
+def create_app() -> web.Application:
+    app = web.Application()
+    app.add_routes(routes)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+if __name__ == "__main__":
+    _log(f"Starting vless2socks Cloud Worker #{WORKER_ID}/{TOTAL_WORKERS} on port {PORT}...")
+    app = create_app()
+    web.run_app(app, host="0.0.0.0", port=PORT)
