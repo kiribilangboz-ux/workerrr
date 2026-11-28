@@ -32,6 +32,7 @@ SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "300"))      # 5 minutes
 VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL", "60"))   # 1 minute
 MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "150"))
 CLEAN_CHECK = os.environ.get("CLEAN_CHECK", "true").lower() in ("true", "1", "yes")
+RESI_ONLY = os.environ.get("RESI_ONLY", "false").lower() in ("true", "1", "yes")
 
 # ── Global State ─────────────────────────────────────────────────────────────
 WORKING_POOL: List[Dict[str, Any]] = []
@@ -178,6 +179,7 @@ async def run_scan_cycle():
             concurrency=CONCURRENCY,
             timeout=4.0,
             max_latency=1000,
+            resi_only=RESI_ONLY,
             clean_check=CLEAN_CHECK,
             min_score=MIN_SCORE,
             on_progress=_progress,
@@ -326,9 +328,10 @@ async def health_handler(request: web.Request):
 
 @routes.get("/pool")
 async def pool_handler(request: web.Request):
-    """Returns vetted proxies in JSON. Supports ?country=HK and ?min_score=60 query filters."""
+    """Returns vetted proxies in JSON. Supports ?country=HK, ?min_score=60, and ?resi=1 query filters."""
     country = request.query.get("country", "").strip().upper()
     min_sc = int(request.query.get("min_score", "0"))
+    resi = request.query.get("resi", "").lower() in ("true", "1", "yes")
 
     async with POOL_LOCK:
         pool_copy = list(WORKING_POOL)
@@ -338,6 +341,8 @@ async def pool_handler(request: web.Request):
         filtered = [p for p in filtered if p.get("country", "").upper() == country]
     if min_sc > 0:
         filtered = [p for p in filtered if p.get("clean_score", 0) >= min_sc]
+    if resi:
+        filtered = [p for p in filtered if p.get("is_resi")]
 
     return web.json_response({
         "worker_id": WORKER_ID,
@@ -349,14 +354,17 @@ async def pool_handler(request: web.Request):
 
 @routes.get("/next")
 async def next_handler(request: web.Request):
-    """Returns 1 best working proxy matching optional country filter."""
+    """Returns 1 best working proxy matching optional country and resi filters."""
     country = request.query.get("country", "").strip().upper()
+    resi = request.query.get("resi", "").lower() in ("true", "1", "yes")
     async with POOL_LOCK:
         pool_copy = list(WORKING_POOL)
 
     filtered = pool_copy
     if country and country != "ALL":
         filtered = [p for p in filtered if p.get("country", "").upper() == country]
+    if resi:
+        filtered = [p for p in filtered if p.get("is_resi")]
 
     if not filtered:
         return web.json_response({"error": "No proxies available in pool"}, status=404)

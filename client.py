@@ -95,6 +95,7 @@ async def fetch_pool_from_worker(
     worker_url: str,
     country: str = "ALL",
     min_score: int = 50,
+    resi_only: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]], str]:
     """Fetches /pool from a single Railway worker. Returns (worker_url, proxies, status_msg)."""
     target_url = f"{worker_url}/pool"
@@ -103,6 +104,8 @@ async def fetch_pool_from_worker(
         params["country"] = country
     if min_score > 0:
         params["min_score"] = str(min_score)
+    if resi_only:
+        params["resi"] = "1"
 
     try:
         async with session.get(target_url, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp:
@@ -120,11 +123,19 @@ async def fetch_pool_from_worker(
 
 # ── Client State ─────────────────────────────────────────────────────────────
 class ClientApp:
-    def __init__(self, worker_urls: List[str], port: int = DEFAULT_SOCKS_PORT, min_score: int = 50, country: str = "ALL"):
+    def __init__(
+        self,
+        worker_urls: List[str],
+        port: int = DEFAULT_SOCKS_PORT,
+        min_score: int = 50,
+        country: str = "ALL",
+        resi_only: bool = False,
+    ):
         self.worker_urls = worker_urls
         self.port = port
         self.min_score = min_score
         self.country = country.upper()
+        self.resi_only = resi_only
         self.pool: List[Dict[str, Any]] = []
         self.pool_idx = 0
         self.active_sb: Optional[SingBoxProcess] = None
@@ -145,7 +156,7 @@ class ClientApp:
 
         async with aiohttp.ClientSession() as session:
             tasks = [
-                fetch_pool_from_worker(session, url, self.country, self.min_score)
+                fetch_pool_from_worker(session, url, self.country, self.min_score, self.resi_only)
                 for url in self.worker_urls
             ]
             results = await asyncio.gather(*tasks)
@@ -254,7 +265,8 @@ class ClientApp:
         print(f"  🛡️ CleanIP.io Score   : {score}/100 -> {risk}")
         print(f"  🏢 ISP / ASN          : {isp}")
         print(f"  ⚡ Latency            : {lat} ms  |  Protocol: {ptype} ({sec})")
-        print(f"  📊 Pool Position      : [{self.pool_idx + 1}/{len(self.pool)}] (Filter: {self.country}, MinScore: {self.min_score})")
+        mode_tag = "🏠 RESIDENTIAL ONLY (Grade A)" if self.resi_only else f"MinScore: {self.min_score}"
+        print(f"  📊 Pool Position      : [{self.pool_idx + 1}/{len(self.pool)}] (Filter: {self.country}, Mode: {mode_tag})")
         print("-" * 70)
 
         print("  ☁️ Cloud Worker Fleet Status:")
@@ -264,7 +276,7 @@ class ClientApp:
         print("-" * 70)
 
         print("  ⌨️ Commands: [N] Next Proxy  |  [B] Blacklist & Next  |  [R] Reload Pool")
-        print("               [C] Change Country Filter  |  [Q] Quit")
+        print("               [S] Toggle Resi Only     |  [C] Filter Country   |  [Q] Quit")
         print("=" * 70)
         print("Press hotkey: ", end="", flush=True)
 
@@ -296,6 +308,13 @@ class ClientApp:
                 self.next_proxy()
             elif cmd == "B":
                 self.blacklist_current()
+            elif cmd == "S":
+                self.resi_only = not self.resi_only
+                mode_name = "🏠 Residential Only (Grade A)" if self.resi_only else "🌐 All Clean Nodes (Score >= 50)"
+                print(f"\n[INFO] Switching mode to: {mode_name}...")
+                await self.refresh_pool()
+                self.start_active_proxy()
+                self.render_dashboard(alert=f"Mode switched to: {mode_name}")
             elif cmd == "R":
                 print("\n[INFO] Refreshing proxy pool from Railway workers...")
                 await self.refresh_pool()
@@ -347,6 +366,7 @@ def main():
     parser.add_argument("--port", type=int, default=DEFAULT_SOCKS_PORT, help="Local SOCKS5 port (default: 1080)")
     parser.add_argument("--country", default="ALL", help="Target country filter (HK, SG, JP, ID, or ALL)")
     parser.add_argument("--min-score", type=int, default=50, help="CleanIP minimum purity score (default: 50)")
+    parser.add_argument("--resi", action="store_true", help="Filter Residential / Mobile IPs only (CleanIP Grade A)")
     args = parser.parse_args()
 
     worker_urls = load_worker_urls(args.workers)
@@ -370,7 +390,13 @@ def main():
         except (KeyboardInterrupt, EOFError):
             sys.exit(0)
 
-    app = ClientApp(worker_urls, port=args.port, min_score=args.min_score, country=args.country)
+    app = ClientApp(
+        worker_urls,
+        port=args.port,
+        min_score=args.min_score,
+        country=args.country,
+        resi_only=args.resi,
+    )
     asyncio.run(app.run())
 
 
