@@ -173,18 +173,25 @@ async def run_scan_cycle():
             if checked % 25 == 0 or checked == total:
                 _log(f"Testing progress: {checked}/{total} checked. (Pool: {len(WORKING_POOL)} clean nodes)")
 
-        tested_results = await test_batch(
-            sharded_proxies,
-            target_regions=TARGET_REGIONS,
-            concurrency=CONCURRENCY,
-            timeout=4.0,
-            max_latency=1000,
-            resi_only=RESI_ONLY,
-            clean_check=CLEAN_CHECK,
-            min_score=MIN_SCORE,
-            on_progress=_progress,
-            max_results=MAX_POOL_SIZE,
-        )
+        try:
+            tested_results = await asyncio.wait_for(
+                test_batch(
+                    sharded_proxies,
+                    target_regions=TARGET_REGIONS,
+                    concurrency=CONCURRENCY,
+                    timeout=4.0,
+                    max_latency=1000,
+                    resi_only=RESI_ONLY,
+                    clean_check=CLEAN_CHECK,
+                    min_score=MIN_SCORE,
+                    on_progress=_progress,
+                    max_results=MAX_POOL_SIZE,
+                ),
+                timeout=400.0,
+            )
+        except asyncio.TimeoutError:
+            _log("Testing reached 400s time limit, using proxies collected so far.")
+            tested_results = list(WORKING_POOL)
 
         _log(f"Testing finished! Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}.")
 
@@ -265,28 +272,36 @@ async def run_verify_cycle():
             test_port = 11900 + (port_idx % 200)
             cfg = build_singbox_config(p, socks_port=test_port)
             if not cfg:
-                return None
+                return (p, False, 0)
             sb = SingBoxProcess(singbox_bin)
             try:
                 if not sb.start(cfg, test_port):
-                    return None
+                    return (p, False, 0)
                 await asyncio.sleep(0.04)
                 probe_url = "http://www.google.com/generate_204" if CLEAN_CHECK else "http://cp.cloudflare.com/generate_204"
-                is_alive, lat = await check_liveness_socks(test_port, url=probe_url, timeout=2.5)
-                if is_alive:
-                    p["latency"] = lat
-                    p["tested_at"] = time.time()
-                    return p
-                return None
+                is_alive, lat = await check_liveness_socks(test_port, url=probe_url, timeout=4.0)
+                if not is_alive:
+                    is_alive, lat = await check_liveness_socks(test_port, url="http://cp.cloudflare.com/generate_204", timeout=3.0)
+                return (p, is_alive, lat)
             finally:
                 sb.stop()
 
     tasks = [_probe(p, idx) for idx, p in enumerate(candidates)]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
+    alive = []
     for r in results:
-        if isinstance(r, dict) and r.get("server"):
-            alive.append(r)
+        if isinstance(r, tuple) and len(r) == 3:
+            p, is_alive, lat = r
+            if is_alive:
+                p["fail_count"] = 0
+                p["latency"] = lat
+                p["tested_at"] = time.time()
+                alive.append(p)
+            else:
+                p["fail_count"] = p.get("fail_count", 0) + 1
+                if p["fail_count"] < 3:
+                    alive.append(p)
 
     alive.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
 
@@ -296,7 +311,12 @@ async def run_verify_cycle():
         WORKING_POOL.extend(alive)
         STATE["active_pool_count"] = len(WORKING_POOL)
         if pruned > 0:
-            _log(f"Pool verification: pruned {pruned} stale proxies. {len(WORKING_POOL)} active remaining.")
+            _log(f"Pool verification: pruned {pruned} confirmed dead proxies. {len(WORKING_POOL)} active remaining.")
+
+    # Auto-refill pool if low
+    if len(alive) < 8 and not SCAN_LOCK.locked():
+        _log("Active pool low (< 8 nodes). Automatically triggering background scan to refill pool...")
+        asyncio.create_task(run_scan_cycle())
 
 
 async def verify_worker_loop():

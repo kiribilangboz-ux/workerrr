@@ -238,10 +238,19 @@ async def test_batch(
                 results.append(res)
                 if max_results and len(results) >= max_results:
                     stop_flag[0] = True
+                    while not work_queue.empty():
+                        try:
+                            work_queue.get_nowait()
+                            work_queue.task_done()
+                        except Exception:
+                            break
                     break
 
     workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
-    await asyncio.gather(*workers, return_exceptions=True)
+    try:
+        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), timeout=360.0)
+    except asyncio.TimeoutError:
+        stop_flag[0] = True
 
     # Sort residential first, then lowest latency
     results.sort(key=lambda x: (0 if x.get("is_resi") else 1, x.get("latency", 9999)))

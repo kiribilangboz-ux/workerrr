@@ -180,6 +180,34 @@ class ClientApp:
         self.pool = sorted_pool
         self.pool_idx = 0
 
+        # If pool is empty, attempt to trigger /scan on workers and retry
+        if not self.pool and self.worker_urls:
+            print("[CLIENT] Workers pool empty or refilling. Triggering scan, waiting 8s...")
+            async with aiohttp.ClientSession() as s:
+                for u in self.worker_urls:
+                    try:
+                        await s.post(f"{u}/scan", timeout=aiohttp.ClientTimeout(total=3))
+                    except Exception:
+                        pass
+            await asyncio.sleep(8)
+            async with aiohttp.ClientSession() as session:
+                tasks = [
+                    fetch_pool_from_worker(session, url, self.country, self.min_score, self.resi_only)
+                    for url in self.worker_urls
+                ]
+                results = await asyncio.gather(*tasks)
+            for url, proxies, status_msg in results:
+                self.worker_statuses[url] = status_msg
+                for p in proxies:
+                    k = _proxy_key(p)
+                    ip = p.get("exit_ip", "")
+                    if k not in self.bl_keys and (not ip or ip not in self.bl_ips):
+                        merged[k] = p
+            sorted_pool = list(merged.values())
+            sorted_pool.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+            self.pool = sorted_pool
+            self.pool_idx = 0
+
     def start_active_proxy(self) -> bool:
         """Starts local sing-box with the current active proxy."""
         if not self.pool:
