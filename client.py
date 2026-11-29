@@ -319,8 +319,9 @@ class ClientApp:
         dc_count = len(self.pool) - resi_count
         mode_tag = "🏠 RESIDENTIAL ONLY (Grade A)" if self.resi_only else "🌐 SEMUA (Resi + Biasa)"
         failover_str = "🟢 Aktif (3x toleransi)" if self.auto_failover else "🔴 Nonaktif (IP Terkunci)"
+        bl_tag = f"{len(self.bl_ips)} IP" if self.bl_ips else "0 (Bersih)"
         print(f"  📊 Pool Total         : {len(self.pool)} Proxies  |  Posisi: [{self.pool_idx + 1}/{len(self.pool)}]")
-        print(f"  📦 Rincian Pool       : 🏠 Residential: {resi_count}  |  🏢 IP Biasa (DC): {dc_count}")
+        print(f"  📦 Rincian Pool       : 🏠 Residential: {resi_count}  |  🏢 IP Biasa (DC): {dc_count}  |  🚫 Blacklist: {bl_tag}")
         print(f"  🎯 Mode Aktif         : {mode_tag}  |  Filter: {self.country}")
         print(f"  🔄 Auto-Failover      : {failover_str}")
         print("-" * 70)
@@ -333,7 +334,7 @@ class ClientApp:
 
         print("  ⌨️ Commands: [N] Next Proxy  |  [B] Blacklist & Next  |  [R] Reload Pool")
         print("               [S] Toggle Resi Only     |  [A] Toggle Auto-Failover")
-        print("               [C] Filter Country       |  [Q] Quit")
+        print("               [X] Reset Blacklist      |  [C] Filter Country   |  [Q] Quit")
         print("=" * 70)
         print("Press hotkey: ", end="", flush=True)
 
@@ -397,6 +398,14 @@ class ClientApp:
                 self.consecutive_fails = 0
                 stat = "🟢 AKTIF (3x toleransi)" if self.auto_failover else "🔴 NONAKTIF (IP Terkunci Statis)"
                 self.render_dashboard(alert=f"Auto-Failover diubah ke: {stat}")
+            elif cmd == "X":
+                self.bl_keys.clear()
+                self.bl_ips.clear()
+                save_blacklist(self.bl_keys, self.bl_ips)
+                print("\n[INFO] Blacklist dibersihkan! Mengambil ulang semua proxy dari Railway...")
+                await self.refresh_pool()
+                self.start_active_proxy()
+                self.render_dashboard(alert=f"Blacklist berhasil direset! Total pool sekarang: {len(self.pool)} proxies.")
             elif cmd == "R":
                 print("\n[INFO] Refreshing proxy pool from Railway workers...")
                 await self.refresh_pool()
