@@ -337,11 +337,14 @@ routes = web.RouteTableDef()
 
 @routes.get("/health")
 async def health_handler(request: web.Request):
+    resi_cnt = sum(1 for p in WORKING_POOL if p.get("is_resi"))
     return web.json_response({
         "status": "ok",
         "worker_id": WORKER_ID,
         "total_workers": TOTAL_WORKERS,
         "pool_size": len(WORKING_POOL),
+        "residential_count": resi_cnt,
+        "datacenter_count": len(WORKING_POOL) - resi_cnt,
         "state": STATE["status"],
     })
 
@@ -428,6 +431,9 @@ async def index_handler(request: web.Request):
     uptime_sec = int(time.time() - STATE["uptime_start"])
     uptime_str = f"{uptime_sec // 3600}h {(uptime_sec % 3600) // 60}m {uptime_sec % 60}s"
     
+    resi_total = sum(1 for p in WORKING_POOL if p.get("is_resi"))
+    dc_total = len(WORKING_POOL) - resi_total
+    
     country_badges = "".join(
         f'<span class="badge country">{c}: {cnt}</span>'
         for c, cnt in sorted(STATE["country_counts"].items(), key=lambda x: -x[1])
@@ -489,16 +495,16 @@ async def index_handler(request: web.Request):
 
     <div class="grid">
       <div class="card">
-        <div class="card-label">Active Pool</div>
+        <div class="card-label">Total Pool</div>
         <div class="card-val" style="color: #4ade80;">{STATE["active_pool_count"]}</div>
       </div>
       <div class="card">
-        <div class="card-label">CleanIP Filter</div>
-        <div class="card-val">Score &ge; {MIN_SCORE}</div>
+        <div class="card-label">🏠 Residential (Grade A)</div>
+        <div class="card-val" style="color: #38bdf8;">{resi_total}</div>
       </div>
       <div class="card">
-        <div class="card-label">Target Regions</div>
-        <div class="card-val" style="font-size: 18px; margin-top: 4px;">{TARGET_REGIONS_RAW}</div>
+        <div class="card-label">🏢 IP Biasa (Datacenter)</div>
+        <div class="card-val" style="color: #facc15;">{dc_total}</div>
       </div>
       <div class="card">
         <div class="card-label">Uptime</div>

@@ -315,9 +315,13 @@ class ClientApp:
         print(f"  🛡️ CleanIP.io Score   : {score}/100 -> {risk}")
         print(f"  🏢 ISP / ASN          : {isp}")
         print(f"  ⚡ Latency            : {lat} ms  |  Protocol: {ptype} ({sec})")
-        mode_tag = "🏠 RESIDENTIAL ONLY (Grade A)" if self.resi_only else f"MinScore: {self.min_score}"
+        resi_count = sum(1 for x in self.pool if x.get("is_resi"))
+        dc_count = len(self.pool) - resi_count
+        mode_tag = "🏠 RESIDENTIAL ONLY (Grade A)" if self.resi_only else "🌐 SEMUA (Resi + Biasa)"
         failover_str = "🟢 Aktif (3x toleransi)" if self.auto_failover else "🔴 Nonaktif (IP Terkunci)"
-        print(f"  📊 Pool Position      : [{self.pool_idx + 1}/{len(self.pool)}] (Filter: {self.country}, Mode: {mode_tag})")
+        print(f"  📊 Pool Total         : {len(self.pool)} Proxies  |  Posisi: [{self.pool_idx + 1}/{len(self.pool)}]")
+        print(f"  📦 Rincian Pool       : 🏠 Residential: {resi_count}  |  🏢 IP Biasa (DC): {dc_count}")
+        print(f"  🎯 Mode Aktif         : {mode_tag}  |  Filter: {self.country}")
         print(f"  🔄 Auto-Failover      : {failover_str}")
         print("-" * 70)
 
