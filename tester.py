@@ -44,11 +44,12 @@ async def test_one_proxy(
     clean_check: bool = False,
     udp_check: bool = False,
     min_score: int = 0,
+    skip_tcp_check: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     3-Stage Funnel testing for maximum speed & 100% accuracy:
-      - Stage 1: Fast pre-flight TCP check on host:port (drops dead servers in <1.2s without sing-box)
-      - Stage 2: Fast zero-byte 204 liveness probe via SOCKS5 (drops dead nodes in <2.0s without ip-api)
+      - Stage 1: Fast pre-flight TCP check on host:port (drops dead servers in <1.0s without sing-box)
+      - Stage 2: Fast zero-byte 204 liveness probe via SOCKS5 (drops dead nodes without ip-api)
       - Stage 3: Deep inspection via ip-api.com (only for confirmed working proxies)
       - Stage 4: Optional UDP check (if requested)
     """
@@ -58,9 +59,10 @@ async def test_one_proxy(
         return None
 
     # ── Stage 1: Fast Pre-flight TCP Check (No Subprocess Overhead) ──────────
-    tcp_ok = await fast_tcp_check(server, server_port, timeout=1.2)
-    if not tcp_ok:
-        return None
+    if not skip_tcp_check:
+        tcp_ok = await fast_tcp_check(server, server_port, timeout=1.0)
+        if not tcp_ok:
+            return None
 
     config = build_singbox_config(proxy, socks_port=port)
     if not config:
@@ -72,11 +74,12 @@ async def test_one_proxy(
         if not started:
             return None
 
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(0.06)
 
         # ── Stage 2: Fast Liveness / Handshake Probe (Zero-byte 204) ────────
+        # Beri toleransi cold-start TLS/Reality handshake minimal 2.5 detik sebelum cek latency
         probe_url = "http://www.google.com/generate_204" if clean_check else "http://cp.cloudflare.com/generate_204"
-        probe_to = min(2.0, max_latency / 1000.0) if max_latency else 2.0
+        probe_to = max(2.5, min(timeout, (max_latency / 1000.0) + 1.0)) if max_latency else max(2.5, timeout)
         is_alive, live_lat = await check_liveness_socks(port, url=probe_url, timeout=probe_to)
         if not is_alive:
             return None
@@ -137,6 +140,33 @@ async def test_one_proxy(
         sb.stop()
 
 
+def proxy_priority(proxy: Dict[str, Any], target_regions: set | None = None) -> int:
+    """Scores a proxy candidate so Reality/Trojan/TCP and target-region hints run first."""
+    score = 0
+    sec = (proxy.get("security") or "").lower()
+    ptype = (proxy.get("type") or "").lower()
+    trans = (proxy.get("transport") or "tcp").lower()
+
+    if sec == "reality":
+        score += 35
+    elif ptype == "trojan":
+        score += 25
+    elif trans == "tcp":
+        score += 20
+    elif trans == "ws":
+        score -= 10
+
+    if target_regions:
+        hint = (proxy.get("hint_country") or "").upper()
+        name_u = (proxy.get("name", "") + " " + proxy.get("server", "")).upper()
+        for t in target_regions:
+            if hint == t:
+                score += 60
+            elif t in name_u:
+                score += 30
+    return score
+
+
 async def test_batch(
     proxies: List[Dict[str, Any]],
     target_regions: List[str] | None = None,
@@ -150,11 +180,15 @@ async def test_batch(
     on_progress: Optional[Callable] = None,   # (checked, total, result_or_None)
     on_tested_key: Optional[Callable] = None, # (proxy_key) — called after each test (pass or fail)
     max_results: int | None = None,           # stop early when this many found
+    preserve_order: bool = False,             # keep caller's rotated queue order instead of re-sorting
+    tcp_concurrency: int = 120,               # high-concurrency lightweight Stage 1 TCP pre-checks
+    batch_timeout: float = 360.0,             # max seconds for batch testing
 ) -> List[Dict[str, Any]]:
     """
-    Test a list of parsed proxy configs with 3-stage funnel pipeline.
-    Stops early when max_results working proxies found.
-    Returns list of working proxy dicts (all countries unless target_regions set).
+    Test a list of parsed proxy configs with a streaming 2-stage pipeline:
+      1) High-concurrency lightweight TCP pre-checks drop dead hosts fast without sing-box
+      2) Dedicated sing-box workers inspect only TCP-reachable nodes
+    Stops early when max_results working proxies are found or batch_timeout expires.
     """
     singbox_path = find_singbox()
     if not singbox_path:
@@ -164,36 +198,15 @@ async def test_batch(
     results = []
     checked = [0]
     stop_flag = [False]
+    tcp_all_done = [False]
     total = len(proxies)
+    if total == 0:
+        return results
     loop = asyncio.get_event_loop()
 
-    # Smart priority: VLESS Reality > Trojan > Direct TCP > Hint Country match
-    def _prio(p):
-        score = 0
-        sec = (p.get("security") or "").lower()
-        ptype = (p.get("type") or "").lower()
-        trans = (p.get("transport") or "tcp").lower()
-
-        if sec == "reality":
-            score += 35
-        elif ptype == "trojan":
-            score += 25
-        elif trans == "tcp":
-            score += 20
-        elif trans == "ws":
-            score -= 10
-
-        if target:
-            hint = (p.get("hint_country") or "").upper()
-            name_u = (p.get("name", "") + " " + p.get("server", "")).upper()
-            for t in target:
-                if hint == t:
-                    score += 60
-                elif t in name_u:
-                    score += 30
-        return score
-
-    shuffled = sorted(proxies, key=_prio, reverse=True)
+    ordered = list(proxies) if preserve_order else sorted(
+        proxies, key=lambda p: proxy_priority(p, target), reverse=True
+    )
 
     # Dedicated port queue: exactly concurrency ports, zero collisions
     port_queue: asyncio.Queue = asyncio.Queue()
@@ -201,56 +214,97 @@ async def test_batch(
         port_queue.put_nowait(_PORT_BASE + i)
 
     work_queue: asyncio.Queue = asyncio.Queue()
-    for p in shuffled:
+    for p in ordered:
         work_queue.put_nowait(p)
 
-    async def _worker():
+    # Bounded buffer keeps Stage 1 TCP checks ahead of sing-box without excessive memory
+    alive_queue: asyncio.Queue = asyncio.Queue(maxsize=max(concurrency * 4, 60))
+    num_tcp_workers = min(max(1, tcp_concurrency), total)
+    tcp_active = [num_tcp_workers]
+
+    def _record_outcome(proxy_item: Dict[str, Any], res: Optional[Dict[str, Any]]):
+        key = _proxy_key(proxy_item)
+        checked[0] += 1
+        if on_tested_key:
+            on_tested_key(key)
+        if on_progress:
+            on_progress(checked[0], total, res)
+        if res:
+            results.append(res)
+            if max_results and len(results) >= max_results:
+                stop_flag[0] = True
+
+    async def _tcp_worker():
+        try:
+            while not stop_flag[0]:
+                try:
+                    proxy = work_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+                server = proxy.get("server", "")
+                server_port = proxy.get("server_port", 0)
+                tcp_ok = False
+                if server and server_port:
+                    tcp_ok = await fast_tcp_check(server, server_port, timeout=1.0)
+
+                if not tcp_ok:
+                    _record_outcome(proxy, None)
+                    continue
+
+                while not stop_flag[0]:
+                    try:
+                        alive_queue.put_nowait(proxy)
+                        break
+                    except asyncio.QueueFull:
+                        await asyncio.sleep(0.05)
+        finally:
+            tcp_active[0] -= 1
+            if tcp_active[0] <= 0:
+                tcp_all_done[0] = True
+
+    overall_step_timeout = max(timeout + 3.0, 6.5)
+
+    async def _sb_worker():
         while not stop_flag[0]:
             try:
-                proxy = work_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+                proxy = await asyncio.wait_for(alive_queue.get(), timeout=0.35)
+            except asyncio.TimeoutError:
+                if tcp_all_done[0] and alive_queue.empty():
+                    break
+                continue
 
             port = await port_queue.get()
+            res = None
             try:
                 res = await asyncio.wait_for(
                     test_one_proxy(
                         proxy, singbox_path, target, port, loop,
                         timeout=timeout, max_latency=max_latency,
                         resi_only=resi_only, clean_check=clean_check, udp_check=udp_check,
-                        min_score=min_score,
+                        min_score=min_score, skip_tcp_check=True,
                     ),
-                    timeout=timeout + 1.2,
+                    timeout=overall_step_timeout,
                 )
             except Exception:
                 res = None
             finally:
                 port_queue.put_nowait(port)
-                work_queue.task_done()
+                alive_queue.task_done()
 
-            key = _proxy_key(proxy)
-            checked[0] += 1
-            if on_tested_key:
-                on_tested_key(key)
-            if on_progress:
-                on_progress(checked[0], total, res)
-            if res:
-                results.append(res)
-                if max_results and len(results) >= max_results:
-                    stop_flag[0] = True
-                    while not work_queue.empty():
-                        try:
-                            work_queue.get_nowait()
-                            work_queue.task_done()
-                        except Exception:
-                            break
-                    break
+            _record_outcome(proxy, res)
 
-    workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
+    tcp_tasks = [asyncio.create_task(_tcp_worker()) for _ in range(num_tcp_workers)]
+    sb_tasks = [asyncio.create_task(_sb_worker()) for _ in range(concurrency)]
+    all_tasks = tcp_tasks + sb_tasks
     try:
-        await asyncio.wait_for(asyncio.gather(*workers, return_exceptions=True), timeout=360.0)
+        await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=batch_timeout)
     except asyncio.TimeoutError:
         stop_flag[0] = True
+        for t in all_tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*all_tasks, return_exceptions=True)
 
     # Sort residential first, then lowest latency
     results.sort(key=lambda x: (0 if x.get("is_resi") else 1, x.get("latency", 9999)))

@@ -17,7 +17,7 @@ from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
 from scraper import get_all_sources, fetch_source, fetch_remote_sources_list, HEADERS, SOURCES_FILE
 from parser import parse_subscription
 from singbox import build_outbound, build_singbox_config, SingBoxProcess, find_singbox, check_liveness_socks
-from tester import test_batch, _proxy_key
+from tester import test_batch, _proxy_key, proxy_priority
 
 # ── Environment & Config ─────────────────────────────────────────────────────
 WORKER_ID = int(os.environ.get("WORKER_ID", "0"))
@@ -28,9 +28,11 @@ TARGET_REGIONS = None if TARGET_REGIONS_RAW in ("ALL", "*", "") else [r.strip() 
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "50"))
 PORT = int(os.environ.get("PORT", "8080"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "25"))
+TCP_CONCURRENCY = int(os.environ.get("TCP_CONCURRENCY", "120"))
 SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "300"))      # 5 minutes
 VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL", "60"))   # 1 minute
 MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "150"))
+MAX_LATENCY_MS = int(os.environ.get("MAX_LATENCY_MS", "2500"))
 CLEAN_CHECK = os.environ.get("CLEAN_CHECK", "true").lower() in ("true", "1", "yes")
 RESI_ONLY = os.environ.get("RESI_ONLY", "false").lower() in ("true", "1", "yes")
 
@@ -52,11 +54,26 @@ STATE = {
     "total_scraped": 0,
     "total_sharded": 0,
     "total_tested": 0,
+    "scan_offset": 0,
     "active_pool_count": 0,
     "country_counts": {},
     "grade_counts": {},
     "last_log": "Worker starting...",
 }
+
+
+def _recompute_pool_stats():
+    """Keeps STATE pool counters synchronized with WORKING_POOL."""
+    cc_map: Dict[str, int] = {}
+    grade_map: Dict[str, int] = {}
+    for p in WORKING_POOL:
+        c = p.get("country", "??")
+        g = p.get("clean_grade", "C")
+        cc_map[c] = cc_map.get(c, 0) + 1
+        grade_map[g] = grade_map.get(g, 0) + 1
+    STATE["active_pool_count"] = len(WORKING_POOL)
+    STATE["country_counts"] = cc_map
+    STATE["grade_counts"] = grade_map
 
 
 def _log(msg: str):
@@ -104,16 +121,13 @@ async def run_scan_cycle():
         all_sources = get_all_sources(extra_urls=remote_sources)
         sorted_sources = sorted(list(set(all_sources)))
 
-        # 3. Feed Sharding: distribute feed URLs evenly across workers
-        if TOTAL_WORKERS > 1:
-            my_sources = [u for idx, u in enumerate(sorted_sources) if (idx % TOTAL_WORKERS) == WORKER_ID]
-        else:
-            my_sources = sorted_sources
-
+        # Fetch all feeds across every worker; deduplicate first, then shard once by proxy hash
+        # (prevents losing ~50% of candidates when feed URLs and proxy hashes are split separately)
+        my_sources = sorted_sources
         STATE["assigned_sources_count"] = len(my_sources)
-        _log(f"Assigned {len(my_sources)} of {len(sorted_sources)} total subscription feeds.")
+        _log(f"Scraping all {len(my_sources)} subscription feeds before hash sharding...")
 
-        # 4. Scrape assigned feeds
+        # 4. Scrape feeds
         connector = TCPConnector(ssl=False, limit=35)
         async with ClientSession(headers=HEADERS, connector=connector) as session:
             tasks = [fetch_source(session, url) for url in my_sources]
@@ -142,7 +156,19 @@ async def run_scan_cycle():
             STATE["status"] = "idle"
             return
 
-        # 6. Test Batch with sing-box (CleanIP Score >= MIN_SCORE, Google 204 OK)
+        # Skip nodes already alive in WORKING_POOL and continue from previous scan_offset
+        async with POOL_LOCK:
+            active_keys = {_proxy_sharding_key(x) for x in WORKING_POOL}
+        target_set = set(TARGET_REGIONS) if TARGET_REGIONS else None
+        candidates = [p for p in sharded_proxies if _proxy_sharding_key(p) not in active_keys]
+        if not candidates:
+            candidates = list(sharded_proxies)
+        candidates.sort(key=lambda p: (-proxy_priority(p, target_set), _proxy_sharding_key(p)))
+
+        offset = STATE["scan_offset"] % len(candidates)
+        ordered_candidates = candidates[offset:] + candidates[:offset]
+
+        # 6. Test Batch with 2-stage pipeline (TCP pre-check + sing-box inspection)
         STATE["status"] = "testing"
         singbox_bin = find_singbox()
         if not singbox_bin:
@@ -150,50 +176,63 @@ async def run_scan_cycle():
             STATE["status"] = "error"
             return
 
-        _log(f"Testing batch of {len(sharded_proxies)} proxies with concurrency {CONCURRENCY}...")
+        _log(
+            f"Testing {len(ordered_candidates)} candidates from offset {offset}/{len(candidates)} "
+            f"(tcp_conc={TCP_CONCURRENCY}, sb_conc={CONCURRENCY})..."
+        )
+
+        cycle_checked = [0]
 
         def _progress(checked, total, res):
+            cycle_checked[0] = checked
             STATE["total_tested"] = checked
             if res:
                 res["outbound"] = build_outbound(res)
                 k = _proxy_sharding_key(res)
-                # Stream in real-time into pool
                 if not any(_proxy_sharding_key(x) == k for x in WORKING_POOL):
                     WORKING_POOL.append(res)
                     WORKING_POOL.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
                     if len(WORKING_POOL) > MAX_POOL_SIZE:
                         WORKING_POOL.pop()
-                    
-                    c = res.get("country", "??")
-                    g = res.get("clean_grade", "C")
-                    STATE["country_counts"][c] = STATE["country_counts"].get(c, 0) + 1
-                    STATE["grade_counts"][g] = STATE["grade_counts"].get(g, 0) + 1
-                    STATE["active_pool_count"] = len(WORKING_POOL)
+                    _recompute_pool_stats()
 
-            if checked % 25 == 0 or checked == total:
+            if checked % 500 == 0 or checked == total:
                 _log(f"Testing progress: {checked}/{total} checked. (Pool: {len(WORKING_POOL)} clean nodes)")
 
         try:
             tested_results = await asyncio.wait_for(
                 test_batch(
-                    sharded_proxies,
+                    ordered_candidates,
                     target_regions=TARGET_REGIONS,
                     concurrency=CONCURRENCY,
                     timeout=4.0,
-                    max_latency=1000,
+                    max_latency=MAX_LATENCY_MS,
                     resi_only=RESI_ONLY,
                     clean_check=CLEAN_CHECK,
                     min_score=MIN_SCORE,
                     on_progress=_progress,
                     max_results=MAX_POOL_SIZE,
+                    preserve_order=True,
+                    tcp_concurrency=TCP_CONCURRENCY,
+                    batch_timeout=360.0,
                 ),
-                timeout=400.0,
+                timeout=420.0,
             )
         except asyncio.TimeoutError:
-            _log("Testing reached 400s time limit, using proxies collected so far.")
+            _log("Testing reached 420s guard limit, using proxies collected so far.")
             tested_results = list(WORKING_POOL)
 
-        _log(f"Testing finished! Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}.")
+        # Advance scan cursor so the next cycle inspects untouched candidates instead of repeating index 0
+        if cycle_checked[0] >= len(ordered_candidates) or cycle_checked[0] == 0:
+            STATE["scan_offset"] = 0
+        else:
+            STATE["scan_offset"] = (offset + cycle_checked[0]) % len(candidates)
+
+        _log(
+            f"Testing finished ({cycle_checked[0]}/{len(ordered_candidates)} checked)! "
+            f"Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}. "
+            f"Next offset: {STATE['scan_offset']}."
+        )
 
         # 7. Attach outbound sing-box JSON blocks for instant client use
         for item in tested_results:
@@ -210,19 +249,7 @@ async def run_scan_cycle():
             merged.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
             WORKING_POOL.clear()
             WORKING_POOL.extend(merged[:MAX_POOL_SIZE])
-
-            # Update stats
-            cc_map = {}
-            grade_map = {}
-            for p in WORKING_POOL:
-                c = p.get("country", "??")
-                g = p.get("clean_grade", "C")
-                cc_map[c] = cc_map.get(c, 0) + 1
-                grade_map[g] = grade_map.get(g, 0) + 1
-
-            STATE["active_pool_count"] = len(WORKING_POOL)
-            STATE["country_counts"] = cc_map
-            STATE["grade_counts"] = grade_map
+            _recompute_pool_stats()
 
             # Save snapshot to pool.json
             try:
@@ -289,32 +316,43 @@ async def run_verify_cycle():
     tasks = [_probe(p, idx) for idx, p in enumerate(candidates)]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    alive = []
+    probe_outcomes = {}
     for r in results:
         if isinstance(r, tuple) and len(r) == 3:
             p, is_alive, lat = r
+            k = _proxy_sharding_key(p)
             if is_alive:
                 p["fail_count"] = 0
                 p["latency"] = lat
                 p["tested_at"] = time.time()
-                alive.append(p)
+                probe_outcomes[k] = (True, p)
             else:
                 p["fail_count"] = p.get("fail_count", 0) + 1
-                if p["fail_count"] < 3:
-                    alive.append(p)
+                probe_outcomes[k] = (p["fail_count"] < 3, p)
 
-    alive.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
-
+    # Merge verification results while preserving newly scanned proxies added during probing
     async with POOL_LOCK:
-        pruned = len(WORKING_POOL) - len(alive)
+        before_len = len(WORKING_POOL)
+        updated_pool = []
+        for cur in WORKING_POOL:
+            k = _proxy_sharding_key(cur)
+            if k in probe_outcomes:
+                keep, updated_item = probe_outcomes[k]
+                if keep:
+                    updated_pool.append(updated_item)
+            else:
+                updated_pool.append(cur)
+
+        updated_pool.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
         WORKING_POOL.clear()
-        WORKING_POOL.extend(alive)
-        STATE["active_pool_count"] = len(WORKING_POOL)
+        WORKING_POOL.extend(updated_pool[:MAX_POOL_SIZE])
+        _recompute_pool_stats()
+        pruned = max(0, before_len - len(WORKING_POOL))
         if pruned > 0:
             _log(f"Pool verification: pruned {pruned} confirmed dead proxies. {len(WORKING_POOL)} active remaining.")
 
     # Auto-refill pool if low
-    if len(alive) < 8 and not SCAN_LOCK.locked():
+    if len(WORKING_POOL) < 8 and not SCAN_LOCK.locked():
         _log("Active pool low (< 8 nodes). Automatically triggering background scan to refill pool...")
         asyncio.create_task(run_scan_cycle())
 
