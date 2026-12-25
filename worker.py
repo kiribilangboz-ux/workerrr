@@ -4,6 +4,7 @@ Scrapes public subscriptions, dynamically synchronizes remote sources from GitHu
 deterministically shards testing across multiple workers (anti-duplication guarantee),
 and serves a verified proxy pool via REST API for client laptops (Aegis Browser).
 """
+import gc
 import os
 import sys
 import json
@@ -16,8 +17,8 @@ from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
 # Core modules
 from scraper import get_all_sources, fetch_source, fetch_remote_sources_list, HEADERS, SOURCES_FILE
 from parser import parse_subscription
-from singbox import build_outbound, build_singbox_config, SingBoxProcess, find_singbox, check_liveness_socks
-from tester import test_batch, _proxy_key, proxy_priority
+from singbox import build_outbound, find_singbox
+from tester import test_batch, probe_liveness_batch, _proxy_key, proxy_priority
 
 # ── Environment & Config ─────────────────────────────────────────────────────
 WORKER_ID = int(os.environ.get("WORKER_ID", "0"))
@@ -27,8 +28,9 @@ TARGET_REGIONS_RAW = os.environ.get("TARGET_REGIONS", "HK,SG,JP,ID").strip().upp
 TARGET_REGIONS = None if TARGET_REGIONS_RAW in ("ALL", "*", "") else [r.strip() for r in TARGET_REGIONS_RAW.split(",") if r.strip()]
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "50"))
 PORT = int(os.environ.get("PORT", "8080"))
-CONCURRENCY = int(os.environ.get("CONCURRENCY", "25"))
-TCP_CONCURRENCY = int(os.environ.get("TCP_CONCURRENCY", "120"))
+CONCURRENCY = max(1, min(int(os.environ.get("CONCURRENCY", "15")), 20))
+TCP_CONCURRENCY = max(1, min(int(os.environ.get("TCP_CONCURRENCY", "60")), 120))
+VERIFY_CONCURRENCY = max(1, min(int(os.environ.get("VERIFY_CONCURRENCY", "15")), 20))
 SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "300"))      # 5 minutes
 VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL", "60"))   # 1 minute
 MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "150"))
@@ -40,6 +42,7 @@ RESI_ONLY = os.environ.get("RESI_ONLY", "false").lower() in ("true", "1", "yes")
 WORKING_POOL: List[Dict[str, Any]] = []
 POOL_LOCK = asyncio.Lock()
 SCAN_LOCK = asyncio.Lock()
+VERIFY_LOCK = asyncio.Lock()
 
 STATE = {
     "worker_id": WORKER_ID,
@@ -142,12 +145,15 @@ async def run_scan_cycle():
                     if k not in seen and p.get("server"):
                         seen.add(k)
                         scraped_proxies.append(p)
+        results_list.clear()
+        seen.clear()
 
         STATE["total_scraped"] = len(scraped_proxies)
         _log(f"Scraped {len(scraped_proxies)} unique candidate proxies from feeds.")
 
         # 5. Config-level Sharding (mathematical guarantee against duplicate tests)
         sharded_proxies = [p for p in scraped_proxies if _belongs_to_worker(p, WORKER_ID, TOTAL_WORKERS)]
+        scraped_proxies.clear()
         STATE["total_sharded"] = len(sharded_proxies)
         _log(f"Assigned {len(sharded_proxies)} proxies for testing (hash % {TOTAL_WORKERS} == {WORKER_ID}).")
 
@@ -163,10 +169,14 @@ async def run_scan_cycle():
         candidates = [p for p in sharded_proxies if _proxy_sharding_key(p) not in active_keys]
         if not candidates:
             candidates = list(sharded_proxies)
+        sharded_proxies.clear()
         candidates.sort(key=lambda p: (-proxy_priority(p, target_set), _proxy_sharding_key(p)))
 
         offset = STATE["scan_offset"] % len(candidates)
         ordered_candidates = candidates[offset:] + candidates[:offset]
+        num_candidates = len(candidates)
+        candidates.clear()
+        gc.collect()
 
         # 6. Test Batch with 2-stage pipeline (TCP pre-check + sing-box inspection)
         STATE["status"] = "testing"
@@ -177,7 +187,7 @@ async def run_scan_cycle():
             return
 
         _log(
-            f"Testing {len(ordered_candidates)} candidates from offset {offset}/{len(candidates)} "
+            f"Testing {len(ordered_candidates)} candidates from offset {offset}/{num_candidates} "
             f"(tcp_conc={TCP_CONCURRENCY}, sb_conc={CONCURRENCY})..."
         )
 
@@ -226,10 +236,14 @@ async def run_scan_cycle():
         if cycle_checked[0] >= len(ordered_candidates) or cycle_checked[0] == 0:
             STATE["scan_offset"] = 0
         else:
-            STATE["scan_offset"] = (offset + cycle_checked[0]) % len(candidates)
+            STATE["scan_offset"] = (offset + cycle_checked[0]) % num_candidates
+
+        total_ordered = len(ordered_candidates)
+        ordered_candidates.clear()
+        gc.collect()
 
         _log(
-            f"Testing finished ({cycle_checked[0]}/{len(ordered_candidates)} checked)! "
+            f"Testing finished ({cycle_checked[0]}/{total_ordered} checked)! "
             f"Found {len(tested_results)} working proxies meeting CleanIP score >= {MIN_SCORE}. "
             f"Next offset: {STATE['scan_offset']}."
         )
@@ -271,6 +285,8 @@ async def scan_worker_loop():
     while True:
         try:
             await run_scan_cycle()
+        except asyncio.CancelledError:
+            break
         except Exception as e:
             _log(f"Scan loop error: {e}")
             STATE["status"] = "idle"
@@ -279,82 +295,67 @@ async def scan_worker_loop():
 
 # ── Background Verify Loop ───────────────────────────────────────────────────
 async def run_verify_cycle():
-    """Fast healthcheck on current pool proxies to prune dead nodes."""
-    if not WORKING_POOL:
+    """Fast healthcheck on current pool proxies using 1 shared sing-box per chunk."""
+    if not WORKING_POOL or SCAN_LOCK.locked() or VERIFY_LOCK.locked():
         return
 
     singbox_bin = find_singbox()
     if not singbox_bin:
         return
 
-    async with POOL_LOCK:
-        candidates = list(WORKING_POOL)
+    async with VERIFY_LOCK:
+        async with POOL_LOCK:
+            candidates = list(WORKING_POOL)
+        if not candidates:
+            return
 
-    alive = []
-    # Test up to 15 concurrent liveness checks
-    sem = asyncio.Semaphore(15)
+        results = await probe_liveness_batch(
+            candidates,
+            singbox_bin,
+            base_port=11900,
+            chunk_size=VERIFY_CONCURRENCY,
+            clean_check=CLEAN_CHECK,
+        )
 
-    async def _probe(p, port_idx):
-        async with sem:
-            test_port = 11900 + (port_idx % 200)
-            cfg = build_singbox_config(p, socks_port=test_port)
-            if not cfg:
-                return (p, False, 0)
-            sb = SingBoxProcess(singbox_bin)
-            try:
-                if not sb.start(cfg, test_port):
-                    return (p, False, 0)
-                await asyncio.sleep(0.04)
-                probe_url = "http://www.google.com/generate_204" if CLEAN_CHECK else "http://cp.cloudflare.com/generate_204"
-                is_alive, lat = await check_liveness_socks(test_port, url=probe_url, timeout=4.0)
-                if not is_alive:
-                    is_alive, lat = await check_liveness_socks(test_port, url="http://cp.cloudflare.com/generate_204", timeout=3.0)
-                return (p, is_alive, lat)
-            finally:
-                sb.stop()
+        probe_outcomes = {}
+        for r in results:
+            if isinstance(r, tuple) and len(r) == 3:
+                p, is_alive, lat = r
+                k = _proxy_sharding_key(p)
+                if is_alive:
+                    p["fail_count"] = 0
+                    p["latency"] = lat
+                    p["tested_at"] = time.time()
+                    probe_outcomes[k] = (True, p)
+                else:
+                    p["fail_count"] = p.get("fail_count", 0) + 1
+                    probe_outcomes[k] = (p["fail_count"] < 3, p)
 
-    tasks = [_probe(p, idx) for idx, p in enumerate(candidates)]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Merge verification results while preserving newly scanned proxies added during probing
+        async with POOL_LOCK:
+            before_len = len(WORKING_POOL)
+            updated_pool = []
+            for cur in WORKING_POOL:
+                k = _proxy_sharding_key(cur)
+                if k in probe_outcomes:
+                    keep, updated_item = probe_outcomes[k]
+                    if keep:
+                        updated_pool.append(updated_item)
+                else:
+                    updated_pool.append(cur)
 
-    probe_outcomes = {}
-    for r in results:
-        if isinstance(r, tuple) and len(r) == 3:
-            p, is_alive, lat = r
-            k = _proxy_sharding_key(p)
-            if is_alive:
-                p["fail_count"] = 0
-                p["latency"] = lat
-                p["tested_at"] = time.time()
-                probe_outcomes[k] = (True, p)
-            else:
-                p["fail_count"] = p.get("fail_count", 0) + 1
-                probe_outcomes[k] = (p["fail_count"] < 3, p)
+            updated_pool.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+            WORKING_POOL.clear()
+            WORKING_POOL.extend(updated_pool[:MAX_POOL_SIZE])
+            _recompute_pool_stats()
+            pruned = max(0, before_len - len(WORKING_POOL))
+            if pruned > 0:
+                _log(f"Pool verification: pruned {pruned} confirmed dead proxies. {len(WORKING_POOL)} active remaining.")
 
-    # Merge verification results while preserving newly scanned proxies added during probing
-    async with POOL_LOCK:
-        before_len = len(WORKING_POOL)
-        updated_pool = []
-        for cur in WORKING_POOL:
-            k = _proxy_sharding_key(cur)
-            if k in probe_outcomes:
-                keep, updated_item = probe_outcomes[k]
-                if keep:
-                    updated_pool.append(updated_item)
-            else:
-                updated_pool.append(cur)
-
-        updated_pool.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
-        WORKING_POOL.clear()
-        WORKING_POOL.extend(updated_pool[:MAX_POOL_SIZE])
-        _recompute_pool_stats()
-        pruned = max(0, before_len - len(WORKING_POOL))
-        if pruned > 0:
-            _log(f"Pool verification: pruned {pruned} confirmed dead proxies. {len(WORKING_POOL)} active remaining.")
-
-    # Auto-refill pool if low
-    if len(WORKING_POOL) < 8 and not SCAN_LOCK.locked():
-        _log("Active pool low (< 8 nodes). Automatically triggering background scan to refill pool...")
-        asyncio.create_task(run_scan_cycle())
+        # Auto-refill pool if low
+        if len(WORKING_POOL) < 8 and not SCAN_LOCK.locked():
+            _log("Active pool low (< 8 nodes). Automatically triggering background scan to refill pool...")
+            asyncio.create_task(run_scan_cycle())
 
 
 async def verify_worker_loop():
@@ -364,6 +365,8 @@ async def verify_worker_loop():
         try:
             STATE["last_verify_time"] = time.time()
             await run_verify_cycle()
+        except asyncio.CancelledError:
+            break
         except Exception as e:
             _log(f"Verify loop error: {e}")
         await asyncio.sleep(VERIFY_INTERVAL)
@@ -391,7 +394,10 @@ async def health_handler(request: web.Request):
 async def pool_handler(request: web.Request):
     """Returns vetted proxies in JSON. Supports ?country=HK, ?min_score=60, and ?resi=1 query filters."""
     country = request.query.get("country", "").strip().upper()
-    min_sc = int(request.query.get("min_score", "0"))
+    try:
+        min_sc = int(request.query.get("min_score", "0"))
+    except ValueError:
+        min_sc = 0
     resi = request.query.get("resi", "").lower() in ("true", "1", "yes")
 
     async with POOL_LOCK:
@@ -592,8 +598,11 @@ async def on_startup(app: web.Application):
 
 async def on_cleanup(app: web.Application):
     _log("Worker shutting down...")
-    app["scan_task"].cancel()
-    app["verify_task"].cancel()
+    tasks = [t for t in (app.get("scan_task"), app.get("verify_task")) if t]
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def create_app() -> web.Application:

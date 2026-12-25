@@ -2,6 +2,7 @@
 singbox.py - Generate sing-box configs and manage sing-box process.
 Converts parsed V2Ray/VLESS/VMess/Trojan proxy dicts to sing-box JSON configs.
 """
+import base64
 import os
 import json
 import asyncio
@@ -11,7 +12,7 @@ import time
 import socket
 import struct
 import aiohttp
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 
 # Path to sing-box binary — resolve relative to this file's project
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -60,51 +61,109 @@ def _build_transport(proxy: Dict[str, Any]) -> Optional[Dict]:
     return None  # tcp/kcp — no transport block needed
 
 
+_VALID_UTLS_FPS = {
+    "chrome",
+    "firefox",
+    "edge",
+    "safari",
+    "360",
+    "qq",
+    "ios",
+    "android",
+    "random",
+    "randomized",
+}
+_VALID_VMESS_SEC = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}
+
+
+def _is_valid_reality_pbk(pbk: str) -> bool:
+    if not pbk or any(ch.isspace() for ch in pbk):
+        return False
+    try:
+        norm = pbk.strip().replace("-", "+").replace("_", "/")
+        pad = (-len(norm)) % 4
+        raw = base64.b64decode(norm + ("=" * pad), validate=True)
+        return len(raw) == 32
+    except Exception:
+        return False
+
+
+def _is_valid_reality_sid(sid: str) -> bool:
+    if not sid:
+        return True
+    if len(sid) > 16 or len(sid) % 2 != 0:
+        return False
+    try:
+        bytes.fromhex(sid)
+        return True
+    except Exception:
+        return False
+
+
 def _build_tls(proxy: Dict[str, Any]) -> Optional[Dict]:
-    security = proxy.get("security", "none").lower()
-    sni = proxy.get("sni", "") or proxy.get("host", "") or proxy.get("server", "")
-    fp = proxy.get("fp", "") or ""
+    security = str(proxy.get("security", "none") or "none").lower()
+    sni = str(proxy.get("sni", "") or proxy.get("host", "") or proxy.get("server", "")).strip()
+    fp = str(proxy.get("fp", "") or "").strip().lower()
+    fp_valid = fp if fp in _VALID_UTLS_FPS else ""
     if security == "reality":
-        tls = {
+        pbk = str(proxy.get("pbk", "") or "").strip()
+        sid = str(proxy.get("sid", "") or "").strip()
+        if not _is_valid_reality_pbk(pbk) or not _is_valid_reality_sid(sid):
+            raise ValueError("Invalid Reality public_key or short_id")
+        return {
             "enabled": True,
             "server_name": sni,
+            "utls": {"enabled": True, "fingerprint": fp_valid or "chrome"},
             "reality": {
                 "enabled": True,
-                "public_key": proxy.get("pbk", ""),
-                "short_id": proxy.get("sid", ""),
+                "public_key": pbk,
+                "short_id": sid,
             },
         }
-        if fp:
-            tls["utls"] = {"enabled": True, "fingerprint": fp}
-        return tls
     elif security == "tls" or proxy.get("tls"):
-        tls = {"enabled": True, "server_name": sni}
-        if fp:
-            tls["utls"] = {"enabled": True, "fingerprint": fp}
+        tls: Dict[str, Any] = {"enabled": True, "server_name": sni}
+        if fp_valid:
+            tls["utls"] = {"enabled": True, "fingerprint": fp_valid}
         return tls
     return None
 
 
 def build_outbound(proxy: Dict[str, Any], tag: str = "proxy") -> Optional[Dict]:
     """Build sing-box outbound block from parsed proxy dict."""
-    ptype = proxy.get("type", "").lower()
-    server = proxy.get("server", "")
-    port = proxy.get("server_port", 443)
-    if not server or not port:
+    ptype = str(proxy.get("type", "") or "").lower()
+    server = str(proxy.get("server", "") or "").strip()
+    try:
+        port = int(proxy.get("server_port", 443))
+    except Exception:
+        return None
+    if not server or any(ch.isspace() for ch in server) or port <= 0 or port > 65535:
         return None
 
-    tls = _build_tls(proxy)
+    try:
+        tls = _build_tls(proxy)
+    except ValueError:
+        return None
     transport = _build_transport(proxy)
 
     if ptype == "vmess":
+        uuid = str(proxy.get("uuid", "") or "").strip()
+        if not uuid:
+            return None
+        sec = str(proxy.get("security", "auto") or "auto").lower()
+        if sec not in _VALID_VMESS_SEC:
+            sec = "auto"
+        try:
+            alter_id = max(0, int(proxy.get("alter_id", 0)))
+        except Exception:
+            alter_id = 0
         ob = {
             "type": "vmess",
             "tag": tag,
             "server": server,
             "server_port": port,
-            "uuid": proxy.get("uuid", ""),
-            "security": proxy.get("security", "auto") or "auto",
-            "alter_id": proxy.get("alter_id", 0),
+            "uuid": uuid,
+            "security": sec,
+            "alter_id": alter_id,
         }
         if tls:
             ob["tls"] = tls
@@ -113,12 +172,15 @@ def build_outbound(proxy: Dict[str, Any], tag: str = "proxy") -> Optional[Dict]:
         return ob
 
     elif ptype == "vless":
+        uuid = str(proxy.get("uuid", "") or "").strip()
+        if not uuid:
+            return None
         ob = {
             "type": "vless",
             "tag": tag,
             "server": server,
             "server_port": port,
-            "uuid": proxy.get("uuid", ""),
+            "uuid": uuid,
         }
         if tls:
             ob["tls"] = tls
@@ -127,15 +189,18 @@ def build_outbound(proxy: Dict[str, Any], tag: str = "proxy") -> Optional[Dict]:
         return ob
 
     elif ptype == "trojan":
+        password = str(proxy.get("password", "") or "")
+        if not password:
+            return None
         ob = {
             "type": "trojan",
             "tag": tag,
             "server": server,
             "server_port": port,
-            "password": proxy.get("password", ""),
+            "password": password,
         }
         # Trojan always TLS
-        sni = proxy.get("sni", "") or server
+        sni = str(proxy.get("sni", "") or server).strip()
         ob["tls"] = {"enabled": True, "server_name": sni}
         if transport:
             ob["transport"] = transport
@@ -144,31 +209,56 @@ def build_outbound(proxy: Dict[str, Any], tag: str = "proxy") -> Optional[Dict]:
     return None
 
 
-def build_singbox_config(proxy: Dict[str, Any], socks_port: int = 10800) -> Optional[Dict]:
-    """Build full sing-box config JSON dict."""
-    outbound = proxy.get("outbound") or build_outbound(proxy, tag="proxy")
-    if not outbound:
+def build_multi_singbox_config(slot_proxies: List[Tuple[int, Dict[str, Any]]]) -> Optional[Dict]:
+    """Build a single sing-box config with multiple SOCKS5 ports mapped 1-to-1 to distinct outbounds."""
+    inbounds = []
+    outbounds = []
+    rules = []
+
+    for idx, (socks_port, proxy) in enumerate(slot_proxies):
+        if not proxy:
+            continue
+        raw_ob = proxy.get("outbound")
+        outbound = dict(raw_ob) if isinstance(raw_ob, dict) else build_outbound(proxy, tag=f"proxy-{idx}")
+        if not outbound:
+            continue
+        ob_tag = f"proxy-{idx}"
+        in_tag = f"socks-in-{idx}"
+        outbound["tag"] = ob_tag
+
+        inbounds.append({
+            "type": "socks",
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "listen_port": int(socks_port),
+            "users": [],
+        })
+        outbounds.append(outbound)
+        rules.append({
+            "inbound": [in_tag],
+            "outbound": ob_tag,
+        })
+
+    if not inbounds or not outbounds:
         return None
+
+    outbounds.append({"type": "direct", "tag": "direct"})
     return {
         "log": {"level": "error", "output": ""},
-        "inbounds": [
-            {
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": "127.0.0.1",
-                "listen_port": socks_port,
-                "users": [],
-            }
-        ],
-        "outbounds": [
-            outbound,
-            {"type": "direct", "tag": "direct"},
-        ],
+        "inbounds": inbounds,
+        "outbounds": outbounds,
         "route": {
-            "rules": [],
-            "final": "proxy",
+            "rules": rules,
+            "final": outbounds[0]["tag"],
         },
     }
+
+
+def build_singbox_config(proxy: Dict[str, Any], socks_port: int = 10800) -> Optional[Dict]:
+    """Build full sing-box config JSON dict for a single proxy port."""
+    if not proxy:
+        return None
+    return build_multi_singbox_config([(socks_port, proxy)])
 
 
 def kill_port(port: int):
@@ -198,58 +288,162 @@ def kill_port(port: int):
             pass
 
 
+def _is_port_bound(port: int) -> bool:
+    """Fast local TCP check to see if a port already has a listener."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
 class SingBoxProcess:
-    """Manage a single sing-box process."""
+    """Manage a single sing-box process (sync and async safe, zero zombie processes)."""
 
     def __init__(self, singbox_path: str):
         self.singbox_path = singbox_path
         self._proc: Optional[subprocess.Popen] = None
+        self._async_proc: Optional[asyncio.subprocess.Process] = None
         self._config_file: Optional[str] = None
 
-    def start(self, config: Dict, port: int) -> bool:
-        """Write config to temp file and start sing-box. Returns True if started."""
-        self.stop()
+    def _write_config(self, config: Dict) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json", prefix="sb_")
         try:
-            fd, path = tempfile.mkstemp(suffix=".json", prefix="sb_")
-            with os.fdopen(fd, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(config, f)
-            self._config_file = path
-            self._proc = subprocess.Popen(
-                [self.singbox_path, "run", "-c", path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            time.sleep(0.04)
-            if self._proc.poll() is not None:
-                # Only if binding fails, attempt kill_port and retry once
-                kill_port(port)
-                self._proc = subprocess.Popen(
-                    [self.singbox_path, "run", "-c", path],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-                time.sleep(0.04)
-            return self._proc.poll() is None
         except Exception:
-            return False
-
-    def stop(self):
-        if self._proc:
             try:
-                self._proc.kill()
+                os.unlink(path)
             except Exception:
                 pass
-            self._proc = None
+            raise
+        self._config_file = path
+        return path
+
+    def _cleanup_config(self):
         if self._config_file and os.path.exists(self._config_file):
             try:
                 os.unlink(self._config_file)
             except Exception:
                 pass
-            self._config_file = None
+        self._config_file = None
+
+    def start(self, config: Dict, port: int) -> bool:
+        """Write config to temp file and start sing-box synchronously. Returns True if started."""
+        self.stop()
+        try:
+            path = self._write_config(config)
+            cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self._proc = subprocess.Popen(
+                [self.singbox_path, "run", "-c", path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=cflags,
+            )
+            time.sleep(0.05)
+            if self._proc.poll() is not None:
+                try:
+                    self._proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                self._proc = None
+                if _is_port_bound(port):
+                    kill_port(port)
+                    self._proc = subprocess.Popen(
+                        [self.singbox_path, "run", "-c", path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=cflags,
+                    )
+                    time.sleep(0.05)
+            ok = self._proc is not None and self._proc.poll() is None
+            if not ok:
+                self.stop()
+            return ok
+        except Exception:
+            self.stop()
+            return False
+
+    async def async_start(self, config: Dict, port: int = 0) -> bool:
+        """Non-blocking async startup for Railway/asyncio workers (no event loop stall)."""
+        await self.async_stop()
+        try:
+            path = self._write_config(config)
+            cflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self._async_proc = await asyncio.create_subprocess_exec(
+                self.singbox_path,
+                "run",
+                "-c",
+                path,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=cflags,
+            )
+            await asyncio.sleep(0.06)
+            if self._async_proc.returncode is not None:
+                try:
+                    await asyncio.wait_for(self._async_proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
+                self._async_proc = None
+                if port and _is_port_bound(port):
+                    await asyncio.to_thread(kill_port, port)
+                    self._async_proc = await asyncio.create_subprocess_exec(
+                        self.singbox_path,
+                        "run",
+                        "-c",
+                        path,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        creationflags=cflags,
+                    )
+                    await asyncio.sleep(0.06)
+            ok = self._async_proc is not None and self._async_proc.returncode is None
+            if not ok:
+                await self.async_stop()
+            return ok
+        except Exception:
+            await self.async_stop()
+            return False
+
+    def stop(self):
+        if self._proc:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.kill()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            self._proc = None
+        if self._async_proc:
+            try:
+                if self._async_proc.returncode is None:
+                    self._async_proc.kill()
+            except Exception:
+                pass
+            self._async_proc = None
+        self._cleanup_config()
+
+    async def async_stop(self):
+        if self._async_proc:
+            try:
+                if self._async_proc.returncode is None:
+                    self._async_proc.kill()
+                await asyncio.wait_for(self._async_proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+            self._async_proc = None
+        if self._proc:
+            await asyncio.to_thread(self.stop)
+            return
+        self._cleanup_config()
 
     def is_running(self) -> bool:
+        if self._async_proc is not None:
+            return self._async_proc.returncode is None
         return self._proc is not None and self._proc.poll() is None
 
 
