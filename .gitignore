@@ -7,3 +7,5 @@ scratch/
 pool.json
 blacklist.json
 gt_pool.json
+gt_login_pool.json
+gt_blacklist.json

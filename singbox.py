@@ -667,3 +667,98 @@ async def _check_ip_via_curl(socks_port: int, timeout: float = 4.0) -> Optional[
     except Exception:
         pass
     return None
+
+
+async def check_cf_trace_via_socks(socks_port: int, timeout: float = 3.5) -> Optional[Dict[str, Any]]:
+    """Fast IP & Country lookup via Cloudflare trace (no rate limit, ideal for bulk GT login scanning)."""
+    proxy_url = f"socks5://127.0.0.1:{socks_port}"
+    try:
+        from aiohttp_socks import ProxyConnector
+        conn = ProxyConnector.from_url(proxy_url)
+        t_obj = aiohttp.ClientTimeout(total=timeout, connect=timeout, sock_connect=timeout, sock_read=timeout)
+        async with aiohttp.ClientSession(connector=conn, timeout=t_obj) as session:
+            async with session.get("https://cloudflare.com/cdn-cgi/trace") as resp:
+                if resp.status == 200:
+                    text = await resp.text(errors="ignore")
+                    d = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+                    ip = d.get("ip", "").strip()
+                    cc = d.get("loc", "").strip().upper()
+                    if ip:
+                        return {
+                            "ip": ip,
+                            "country_code": cc or "??",
+                            "country_name": cc or "??",
+                            "city": "",
+                            "region": "",
+                            "timezone": "",
+                            "isp": "",
+                            "org": "",
+                            "as": "",
+                            "is_resi": False,
+                            "clean_score": 50,
+                            "clean_grade": "GT",
+                            "risk_est": "GT Login TCP",
+                        }
+    except Exception:
+        pass
+    return None
+
+
+async def check_growtopia_login_clean(
+    socks_port: int,
+    timeout: float = 7.5,
+    require_google: bool = True,
+) -> Tuple[bool, str, int]:
+    """
+    Tests whether a SOCKS5 proxy passes Growtopia login endpoints without WAF 403
+    (TCP/HTTPS only, no UDP required):
+      1. Optional Google 204 reachability (for Google OAuth page)
+      2. login.growtopiagame.com/player/login/dashboard (fast WAF 403 rejection)
+      3. www.growtopia1.com/growtopia/server_data.php (200 + meta|)
+    Returns (ok, status_detail, dashboard_latency_ms).
+    """
+    proxy_url = f"socks5://127.0.0.1:{socks_port}"
+    try:
+        from aiohttp_socks import ProxyConnector
+        conn = ProxyConnector.from_url(proxy_url)
+        t_obj = aiohttp.ClientTimeout(total=timeout, connect=min(4.5, timeout), sock_connect=min(4.5, timeout), sock_read=timeout)
+        async with aiohttp.ClientSession(connector=conn, timeout=t_obj) as session:
+            if require_google:
+                async with session.get("http://www.google.com/generate_204", allow_redirects=False) as g_resp:
+                    if g_resp.status != 204:
+                        return (False, f"Google HTTP {g_resp.status}", 0)
+
+            t_dash = time.monotonic()
+            async with session.get(
+                "https://login.growtopiagame.com/player/login/dashboard",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+                    ),
+                },
+                allow_redirects=False,
+            ) as l_resp:
+                l_body = await l_resp.text(errors="ignore")
+                if l_resp.status == 403 or "403 Forbidden" in l_body or "Request blocked" in l_body:
+                    return (False, "WAF 403 Blocked", 0)
+                if l_resp.status not in (200, 301, 302, 303, 307, 308):
+                    return (False, f"dashboard HTTP {l_resp.status}", 0)
+                dash_status = l_resp.status
+                lat = int((time.monotonic() - t_dash) * 1000)
+
+            async with session.post(
+                "https://www.growtopia1.com/growtopia/server_data.php",
+                data=b"version=5.63&platform=0&protocol=237",
+                headers={
+                    "User-Agent": "UbiServices_SDK_2022.9.9_PC64_ansi_static",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            ) as s_resp:
+                s_body = await s_resp.text(errors="ignore")
+                if s_resp.status != 200 or "meta|" not in s_body:
+                    return (False, f"server_data HTTP {s_resp.status}", 0)
+
+            return (True, f"HTTP {dash_status} (ALLOWED)", lat)
+    except Exception as exc:
+        return (False, type(exc).__name__, 0)

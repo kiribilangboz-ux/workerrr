@@ -28,15 +28,22 @@ TARGET_REGIONS_RAW = os.environ.get("TARGET_REGIONS", "HK,SG,JP,ID").strip().upp
 TARGET_REGIONS = None if TARGET_REGIONS_RAW in ("ALL", "*", "") else [r.strip() for r in TARGET_REGIONS_RAW.split(",") if r.strip()]
 MIN_SCORE = int(os.environ.get("MIN_SCORE", "50"))
 PORT = int(os.environ.get("PORT", "8080"))
-CONCURRENCY = max(1, min(int(os.environ.get("CONCURRENCY", "15")), 20))
-TCP_CONCURRENCY = max(1, min(int(os.environ.get("TCP_CONCURRENCY", "60")), 120))
-VERIFY_CONCURRENCY = max(1, min(int(os.environ.get("VERIFY_CONCURRENCY", "15")), 20))
+CONCURRENCY = max(1, min(int(os.environ.get("CONCURRENCY", "8")), 15))
+TCP_CONCURRENCY = max(1, min(int(os.environ.get("TCP_CONCURRENCY", "40")), 120))
+VERIFY_CONCURRENCY = max(1, min(int(os.environ.get("VERIFY_CONCURRENCY", "8")), 15))
+SB_WORKERS = max(1, min(int(os.environ.get("SB_WORKERS", "1")), 2))
 SCAN_INTERVAL = int(os.environ.get("SCAN_INTERVAL", "300"))      # 5 minutes
 VERIFY_INTERVAL = int(os.environ.get("VERIFY_INTERVAL", "60"))   # 1 minute
-MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "150"))
+MAX_POOL_SIZE = int(os.environ.get("MAX_POOL_SIZE", "120"))
+MAX_CANDIDATES_PER_CYCLE = int(os.environ.get("MAX_CANDIDATES_PER_CYCLE", "6000"))
 MAX_LATENCY_MS = int(os.environ.get("MAX_LATENCY_MS", "2500"))
 CLEAN_CHECK = os.environ.get("CLEAN_CHECK", "true").lower() in ("true", "1", "yes")
 RESI_ONLY = os.environ.get("RESI_ONLY", "false").lower() in ("true", "1", "yes")
+GT_LOGIN_CHECK = os.environ.get("GT_LOGIN_CHECK", "false").lower() in ("true", "1", "yes")
+SKIP_IP_API = os.environ.get("SKIP_IP_API", "false").lower() in ("true", "1", "yes")
+KEEP_RAW_URI = os.environ.get("KEEP_RAW_URI", "false").lower() in ("true", "1", "yes")
+ON_DEMAND = os.environ.get("ON_DEMAND", "true").lower() in ("true", "1", "yes")
+ACTIVE_CLIENT_TTL = int(os.environ.get("ACTIVE_CLIENT_TTL", "900"))  # 15 min idle -> pause scans
 
 # ── Global State ─────────────────────────────────────────────────────────────
 WORKING_POOL: List[Dict[str, Any]] = []
@@ -48,7 +55,9 @@ STATE = {
     "worker_id": WORKER_ID,
     "total_workers": TOTAL_WORKERS,
     "status": "starting",
+    "on_demand": ON_DEMAND,
     "uptime_start": time.time(),
+    "last_client_seen": time.time(),
     "last_scan_time": 0,
     "last_scan_duration": 0,
     "last_verify_time": 0,
@@ -61,8 +70,23 @@ STATE = {
     "active_pool_count": 0,
     "country_counts": {},
     "grade_counts": {},
-    "last_log": "Worker starting...",
+    "last_log": "Worker starting (low-RAM on-demand mode)...",
 }
+
+
+def _mark_client_active(reason: str = ""):
+    STATE["last_client_seen"] = time.time()
+    if ON_DEMAND and not SCAN_LOCK.locked():
+        if len(WORKING_POOL) < 8 or STATE.get("status") == "sleeping_idle":
+            if reason:
+                _log(f"Client activity ({reason}) detected with low/idle pool; triggering scan...")
+            asyncio.create_task(run_scan_cycle())
+
+
+def _is_on_demand_active() -> bool:
+    if not ON_DEMAND:
+        return True
+    return (time.time() - float(STATE.get("last_client_seen", 0))) <= ACTIVE_CLIENT_TTL
 
 
 def _recompute_pool_stats():
@@ -130,39 +154,46 @@ async def run_scan_cycle():
         STATE["assigned_sources_count"] = len(my_sources)
         _log(f"Scraping all {len(my_sources)} subscription feeds before hash sharding...")
 
-        # 4. Scrape feeds
-        connector = TCPConnector(ssl=False, limit=35)
-        async with ClientSession(headers=HEADERS, connector=connector) as session:
-            tasks = [fetch_source(session, url) for url in my_sources]
-            results_list = await asyncio.gather(*tasks, return_exceptions=True)
-
-        scraped_proxies = []
+        # 4. Scrape feeds in small batches + strip raw_uri & shard immediately to keep RAM low
+        sharded_proxies = []
         seen = set()
-        for res in results_list:
-            if isinstance(res, list):
-                for p in res:
-                    k = _proxy_sharding_key(p)
-                    if k not in seen and p.get("server"):
-                        seen.add(k)
-                        scraped_proxies.append(p)
-        results_list.clear()
+        total_scraped_unique = 0
+        connector = TCPConnector(ssl=False, limit=25)
+        async with ClientSession(headers=HEADERS, connector=connector) as session:
+            for start_i in range(0, len(my_sources), 25):
+                url_chunk = my_sources[start_i : start_i + 25]
+                results_list = await asyncio.gather(
+                    *[fetch_source(session, url) for url in url_chunk],
+                    return_exceptions=True,
+                )
+                for res in results_list:
+                    if isinstance(res, list):
+                        for p in res:
+                            k = _proxy_sharding_key(p)
+                            if k not in seen and p.get("server"):
+                                seen.add(k)
+                                total_scraped_unique += 1
+                                if _belongs_to_worker(p, WORKER_ID, TOTAL_WORKERS):
+                                    if not KEEP_RAW_URI:
+                                        p.pop("raw_uri", None)
+                                    sharded_proxies.append(p)
+                results_list.clear()
         seen.clear()
+        gc.collect()
 
-        STATE["total_scraped"] = len(scraped_proxies)
-        _log(f"Scraped {len(scraped_proxies)} unique candidate proxies from feeds.")
-
-        # 5. Config-level Sharding (mathematical guarantee against duplicate tests)
-        sharded_proxies = [p for p in scraped_proxies if _belongs_to_worker(p, WORKER_ID, TOTAL_WORKERS)]
-        scraped_proxies.clear()
+        STATE["total_scraped"] = total_scraped_unique
         STATE["total_sharded"] = len(sharded_proxies)
-        _log(f"Assigned {len(sharded_proxies)} proxies for testing (hash % {TOTAL_WORKERS} == {WORKER_ID}).")
+        _log(
+            f"Scraped {total_scraped_unique} unique proxies; assigned {len(sharded_proxies)} "
+            f"(hash % {TOTAL_WORKERS} == {WORKER_ID}, keep_raw_uri={KEEP_RAW_URI})."
+        )
 
         if not sharded_proxies:
             _log("No proxies assigned to this worker in current cycle.")
             STATE["status"] = "idle"
             return
 
-        # Skip nodes already alive in WORKING_POOL and continue from previous scan_offset
+        # Skip nodes already alive in WORKING_POOL and slice up to MAX_CANDIDATES_PER_CYCLE
         async with POOL_LOCK:
             active_keys = {_proxy_sharding_key(x) for x in WORKING_POOL}
         target_set = set(TARGET_REGIONS) if TARGET_REGIONS else None
@@ -172,9 +203,10 @@ async def run_scan_cycle():
         sharded_proxies.clear()
         candidates.sort(key=lambda p: (-proxy_priority(p, target_set), _proxy_sharding_key(p)))
 
-        offset = STATE["scan_offset"] % len(candidates)
-        ordered_candidates = candidates[offset:] + candidates[:offset]
         num_candidates = len(candidates)
+        offset = STATE["scan_offset"] % num_candidates
+        cap = num_candidates if MAX_CANDIDATES_PER_CYCLE <= 0 else min(num_candidates, MAX_CANDIDATES_PER_CYCLE)
+        ordered_candidates = [candidates[(offset + i) % num_candidates] for i in range(cap)]
         candidates.clear()
         gc.collect()
 
@@ -187,8 +219,8 @@ async def run_scan_cycle():
             return
 
         _log(
-            f"Testing {len(ordered_candidates)} candidates from offset {offset}/{num_candidates} "
-            f"(tcp_conc={TCP_CONCURRENCY}, sb_conc={CONCURRENCY})..."
+            f"Testing {len(ordered_candidates)}/{num_candidates} candidates from offset {offset} "
+            f"(tcp_conc={TCP_CONCURRENCY}, sb_conc={CONCURRENCY}, sb_workers={SB_WORKERS})..."
         )
 
         cycle_checked = [0]
@@ -197,6 +229,8 @@ async def run_scan_cycle():
             cycle_checked[0] = checked
             STATE["total_tested"] = checked
             if res:
+                if not KEEP_RAW_URI:
+                    res.pop("raw_uri", None)
                 res["outbound"] = build_outbound(res)
                 k = _proxy_sharding_key(res)
                 if not any(_proxy_sharding_key(x) == k for x in WORKING_POOL):
@@ -225,6 +259,9 @@ async def run_scan_cycle():
                     preserve_order=True,
                     tcp_concurrency=TCP_CONCURRENCY,
                     batch_timeout=360.0,
+                    gt_login_check=GT_LOGIN_CHECK,
+                    skip_ip_api=SKIP_IP_API,
+                    sb_workers=SB_WORKERS,
                 ),
                 timeout=420.0,
             )
@@ -233,8 +270,8 @@ async def run_scan_cycle():
             tested_results = list(WORKING_POOL)
 
         # Advance scan cursor so the next cycle inspects untouched candidates instead of repeating index 0
-        if cycle_checked[0] >= len(ordered_candidates) or cycle_checked[0] == 0:
-            STATE["scan_offset"] = 0
+        if cycle_checked[0] <= 0:
+            STATE["scan_offset"] = (offset + len(ordered_candidates)) % num_candidates
         else:
             STATE["scan_offset"] = (offset + cycle_checked[0]) % num_candidates
 
@@ -280,17 +317,24 @@ async def run_scan_cycle():
 
 
 async def scan_worker_loop():
-    """Background runner for periodic scanning."""
+    """Background runner for periodic scanning (pauses when no active clients in ON_DEMAND mode)."""
     await asyncio.sleep(1)  # brief startup delay
     while True:
         try:
-            await run_scan_cycle()
+            if _is_on_demand_active():
+                await run_scan_cycle()
+            else:
+                if STATE.get("status") != "sleeping_idle":
+                    STATE["status"] = "sleeping_idle"
+                    STATE["last_log"] = "On-demand idle: waiting for client request..."
+                    _log("No client activity recently; pausing background scan until client connects.")
+                    gc.collect()
         except asyncio.CancelledError:
             break
         except Exception as e:
             _log(f"Scan loop error: {e}")
             STATE["status"] = "idle"
-        await asyncio.sleep(SCAN_INTERVAL)
+        await asyncio.sleep(30 if STATE.get("status") == "sleeping_idle" else SCAN_INTERVAL)
 
 
 # ── Background Verify Loop ───────────────────────────────────────────────────
@@ -363,8 +407,9 @@ async def verify_worker_loop():
     await asyncio.sleep(120)  # let first scan finish
     while True:
         try:
-            STATE["last_verify_time"] = time.time()
-            await run_verify_cycle()
+            if _is_on_demand_active():
+                STATE["last_verify_time"] = time.time()
+                await run_verify_cycle()
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -378,7 +423,10 @@ routes = web.RouteTableDef()
 
 @routes.get("/health")
 async def health_handler(request: web.Request):
+    if request.query.get("client", "").lower() in ("1", "true", "yes"):
+        _mark_client_active("heartbeat")
     resi_cnt = sum(1 for p in WORKING_POOL if p.get("is_resi"))
+    idle_sec = max(0, int(time.time() - float(STATE.get("last_client_seen", 0))))
     return web.json_response({
         "status": "ok",
         "worker_id": WORKER_ID,
@@ -387,18 +435,24 @@ async def health_handler(request: web.Request):
         "residential_count": resi_cnt,
         "datacenter_count": len(WORKING_POOL) - resi_cnt,
         "state": STATE["status"],
+        "on_demand": ON_DEMAND,
+        "idle_seconds": idle_sec,
+        "sb_workers": SB_WORKERS,
+        "concurrency": CONCURRENCY,
     })
 
 
 @routes.get("/pool")
 async def pool_handler(request: web.Request):
     """Returns vetted proxies in JSON. Supports ?country=HK, ?min_score=60, and ?resi=1 query filters."""
+    _mark_client_active("/pool")
     country = request.query.get("country", "").strip().upper()
     try:
         min_sc = int(request.query.get("min_score", "0"))
     except ValueError:
         min_sc = 0
     resi = request.query.get("resi", "").lower() in ("true", "1", "yes")
+    gt_only = request.query.get("gt", "").lower() in ("true", "1", "yes")
 
     async with POOL_LOCK:
         pool_copy = list(WORKING_POOL)
@@ -410,6 +464,8 @@ async def pool_handler(request: web.Request):
         filtered = [p for p in filtered if p.get("clean_score", 0) >= min_sc]
     if resi:
         filtered = [p for p in filtered if p.get("is_resi")]
+    if gt_only:
+        filtered = [p for p in filtered if p.get("gt_login_ok")]
 
     return web.json_response({
         "worker_id": WORKER_ID,
@@ -421,9 +477,11 @@ async def pool_handler(request: web.Request):
 
 @routes.get("/next")
 async def next_handler(request: web.Request):
-    """Returns 1 best working proxy matching optional country and resi filters."""
+    """Returns 1 best working proxy matching optional country, resi, and gt filters."""
+    _mark_client_active("/next")
     country = request.query.get("country", "").strip().upper()
     resi = request.query.get("resi", "").lower() in ("true", "1", "yes")
+    gt_only = request.query.get("gt", "").lower() in ("true", "1", "yes")
     async with POOL_LOCK:
         pool_copy = list(WORKING_POOL)
 
@@ -432,6 +490,8 @@ async def next_handler(request: web.Request):
         filtered = [p for p in filtered if p.get("country", "").upper() == country]
     if resi:
         filtered = [p for p in filtered if p.get("is_resi")]
+    if gt_only:
+        filtered = [p for p in filtered if p.get("gt_login_ok")]
 
     if not filtered:
         return web.json_response({"error": "No proxies available in pool"}, status=404)
@@ -463,6 +523,7 @@ async def stats_handler(request: web.Request):
 
 @routes.post("/scan")
 async def trigger_scan_handler(request: web.Request):
+    STATE["last_client_seen"] = time.time()
     if SCAN_LOCK.locked():
         return web.json_response({"status": "busy", "message": "Scan already running"}, status=409)
     asyncio.create_task(run_scan_cycle())

@@ -4,8 +4,9 @@ Each proxy gets a temporary sing-box instance on a random port, then we do an IP
 """
 import asyncio
 import random
+import sys
 import time
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple, Set
 
 from singbox import (
     find_singbox,
@@ -14,6 +15,8 @@ from singbox import (
     build_multi_singbox_config,
     SingBoxProcess,
     check_ip_via_socks,
+    check_cf_trace_via_socks,
+    check_growtopia_login_clean,
     check_google_clean,
     check_liveness_socks,
     fast_tcp_check,
@@ -45,10 +48,17 @@ async def _probe_bound_socks_port(
     clean_check: bool = False,
     udp_check: bool = False,
     min_score: int = 0,
+    gt_login_check: bool = False,
+    skip_ip_api: bool = False,
+    blocked_ips: Optional[Set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Runs Stages 2-4 against an already-running local SOCKS5 port."""
-    probe_url = "http://www.google.com/generate_204" if clean_check else "http://cp.cloudflare.com/generate_204"
-    probe_to = max(2.5, min(timeout, (max_latency / 1000.0) + 1.0)) if max_latency else max(2.5, timeout)
+    gt_status = ""
+    probe_url = "http://www.google.com/generate_204" if (clean_check or gt_login_check) else "http://cp.cloudflare.com/generate_204"
+    if gt_login_check:
+        probe_to = min(3.2, max(2.2, timeout))
+    else:
+        probe_to = max(2.5, min(timeout, (max_latency / 1000.0) + 1.0)) if max_latency else max(2.5, timeout)
     is_alive, live_lat = await check_liveness_socks(port, url=probe_url, timeout=probe_to)
     if not is_alive:
         return None
@@ -56,13 +66,31 @@ async def _probe_bound_socks_port(
     if max_latency and live_lat > max_latency:
         return None
 
-    # ── Stage 3: Deep Quality Inspection (ip-api.com) ────────────────────
-    result = await check_ip_via_socks(port, timeout=3.0)
-    if not result:
-        return None
+    if gt_login_check:
+        gt_to = max(6.5, timeout)
+        gt_ok, gt_status, gt_lat = await check_growtopia_login_clean(port, timeout=gt_to, require_google=False)
+        if not gt_ok:
+            return None
+        if gt_lat > 0:
+            live_lat = gt_lat
 
-    cc = result.get("country_code", "").upper()
-    ip = result.get("ip", "")
+    # ── Stage 3: IP & Geo Inspection (CF trace for bulk GT mode, ip-api otherwise) ──
+    if skip_ip_api:
+        result = await check_cf_trace_via_socks(port, timeout=3.0)
+        if not result:
+            result = await check_ip_via_socks(port, timeout=3.0)
+        if not result:
+            return None
+    else:
+        result = await check_ip_via_socks(port, timeout=3.0)
+        if not result:
+            return None
+
+    cc = (result.get("country_code", "") or "??").upper()
+    ip = str(result.get("ip", "") or "").strip()
+
+    if not ip or (blocked_ips and ip in blocked_ips):
+        return None
 
     if target_regions and cc not in target_regions:
         return None
@@ -86,7 +114,7 @@ async def _probe_bound_socks_port(
         if not udp_ok:
             return None
 
-    return {
+    out = {
         **proxy,
         "country": cc,
         "exit_ip": ip,
@@ -103,6 +131,10 @@ async def _probe_bound_socks_port(
         "latency": live_lat,
         "udp_latency": udp_latency,
     }
+    if gt_login_check:
+        out["gt_login_ok"] = True
+        out["gt_status"] = gt_status
+    return out
 
 
 async def test_one_proxy(
@@ -118,6 +150,9 @@ async def test_one_proxy(
     udp_check: bool = False,
     min_score: int = 0,
     skip_tcp_check: bool = False,
+    gt_login_check: bool = False,
+    skip_ip_api: bool = False,
+    blocked_ips: Optional[Set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     3-Stage Funnel testing for a single proxy via one non-blocking sing-box instance.
@@ -154,6 +189,8 @@ async def test_one_proxy(
             clean_check=clean_check,
             udp_check=udp_check,
             min_score=min_score,
+            gt_login_check=gt_login_check,
+            skip_ip_api=skip_ip_api,
         )
     finally:
         await asyncio.shield(sb.async_stop())
@@ -231,6 +268,105 @@ async def probe_liveness_batch(
     return outcomes
 
 
+async def probe_gt_login_batch(
+    proxies: List[Dict[str, Any]],
+    singbox_path: str,
+    base_port: int = 11950,
+    chunk_size: int = 15,
+    timeout: float = 5.5,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """
+    Filters candidate proxies specifically for gt-login-generator (TCP/HTTPS only, no UDP):
+      - Google 204 reachability
+      - Growtopia server_data.php (HTTP 200 + meta|)
+      - login.growtopiagame.com dashboard (not 403 WAF)
+    Uses 1 shared sing-box process per chunk. Returns (passed_proxies, stats_dict).
+    """
+    passed: List[Dict[str, Any]] = []
+    stats = {"tested": 0, "passed": 0, "waf_blocked": 0, "google_fail": 0, "dead": 0}
+
+    async def _run_chunk(chunk: List[Dict[str, Any]]) -> None:
+        if not chunk:
+            return
+        valid_pairs = [(base_port + i, p) for i, p in enumerate(chunk) if build_outbound(p)]
+        stats["dead"] += len(chunk) - len(valid_pairs)
+        stats["tested"] += len(chunk) - len(valid_pairs)
+        if not valid_pairs:
+            return
+
+        cfg = build_multi_singbox_config(valid_pairs)
+        if not cfg:
+            stats["dead"] += len(valid_pairs)
+            stats["tested"] += len(valid_pairs)
+            return
+
+        sb = SingBoxProcess(singbox_path)
+        try:
+            started = await sb.async_start(cfg, valid_pairs[0][0])
+            if not started:
+                await sb.async_stop()
+                if len(valid_pairs) > 1:
+                    mid = len(valid_pairs) // 2
+                    await _run_chunk([p for _, p in valid_pairs[:mid]])
+                    await _run_chunk([p for _, p in valid_pairs[mid:]])
+                else:
+                    stats["dead"] += 1
+                    stats["tested"] += 1
+                return
+
+            await asyncio.sleep(0.05)
+
+            async def _probe_one(port: int, item: Dict[str, Any]):
+                ok, detail, lat = await check_growtopia_login_clean(port, timeout=timeout, require_google=True)
+                if not ok:
+                    return (item, False, detail, lat, None)
+                cf = None
+                if not item.get("exit_ip") or not item.get("country"):
+                    cf = await check_cf_trace_via_socks(port, timeout=3.0)
+                    if not cf:
+                        cf = await check_ip_via_socks(port, timeout=3.0)
+                return (item, True, detail, lat, cf)
+
+            res_list = await asyncio.gather(
+                *[_probe_one(port, p) for port, p in valid_pairs],
+                return_exceptions=True,
+            )
+            for idx, r in enumerate(res_list):
+                stats["tested"] += 1
+                if not isinstance(r, tuple) or len(r) != 5:
+                    stats["dead"] += 1
+                    continue
+                item, ok, detail, lat, cf = r
+                if ok:
+                    enriched = {
+                        **item,
+                        "gt_login_ok": True,
+                        "gt_status": detail,
+                        "latency": lat,
+                        "tested_at": time.time(),
+                    }
+                    if cf:
+                        enriched["exit_ip"] = cf.get("ip") or item.get("exit_ip", "")
+                        enriched["country"] = cf.get("country_code") or item.get("country", "??")
+                    passed.append(enriched)
+                    stats["passed"] += 1
+                elif "403" in detail or "WAF" in detail:
+                    stats["waf_blocked"] += 1
+                elif "Google" in detail:
+                    stats["google_fail"] += 1
+                else:
+                    stats["dead"] += 1
+        finally:
+            await asyncio.shield(sb.async_stop())
+
+    step = max(1, min(int(chunk_size), 20))
+    for i in range(0, len(proxies), step):
+        await _run_chunk(proxies[i : i + step])
+
+    passed.sort(key=lambda x: x.get("latency", 9999))
+    return passed, stats
+
+
 def proxy_priority(proxy: Dict[str, Any], target_regions: set | None = None) -> int:
     """Scores a proxy candidate so Reality/Trojan/TCP and target-region hints run first."""
     score = 0
@@ -274,6 +410,11 @@ async def test_batch(
     preserve_order: bool = False,             # keep caller's rotated queue order instead of re-sorting
     tcp_concurrency: int = 120,               # high-concurrency lightweight Stage 1 TCP pre-checks
     batch_timeout: float = 360.0,             # max seconds for batch testing
+    gt_login_check: bool = False,             # TCP/HTTPS check for gt-login-generator (no UDP)
+    skip_ip_api: bool = False,                # use CF trace instead of ip-api.com (no 45/min limit)
+    blocked_keys: Optional[Set[str]] = None,  # proxy keys to exclude from results/target quota
+    blocked_ips: Optional[Set[str]] = None,   # exit IPs to exclude from results/target quota
+    sb_workers: Optional[int] = None,         # optional override for parallel sing-box instances
 ) -> List[Dict[str, Any]]:
     """
     Test a list of parsed proxy configs with a streaming 2-stage pipeline:
@@ -310,6 +451,10 @@ async def test_batch(
 
     def _record_outcome(proxy_item: Dict[str, Any], res: Optional[Dict[str, Any]]):
         key = _proxy_key(proxy_item)
+        if res:
+            res_ip = str(res.get("exit_ip", "") or "").strip()
+            if (blocked_keys and key in blocked_keys) or (blocked_ips and res_ip and res_ip in blocked_ips):
+                res = None
         checked[0] += 1
         if on_tested_key:
             on_tested_key(key)
@@ -349,17 +494,21 @@ async def test_batch(
             if tcp_active[0] <= 0:
                 tcp_all_done[0] = True
 
-    chunk_size = max(1, min(int(concurrency), 20))
-    overall_step_timeout = max(timeout + 3.5, 7.0)
+    if sb_workers is not None:
+        num_sb_workers = max(1, min(int(sb_workers), 4))
+    else:
+        num_sb_workers = 2 if (total >= 30 and concurrency >= 4) else 1
+    chunk_size = max(1, min(int(concurrency), 15))
+    overall_step_timeout = max(timeout + 7.0, 12.0) if gt_login_check else max(timeout + 3.5, 7.0)
 
-    async def _run_sb_chunk(items: List[Dict[str, Any]]):
+    async def _run_sb_chunk(items: List[Dict[str, Any]], port_offset: int):
         if not items or stop_flag[0]:
             return
 
         valid_pairs = []
         for idx, p in enumerate(items):
             if build_outbound(p):
-                valid_pairs.append((_PORT_BASE + idx, p))
+                valid_pairs.append((_PORT_BASE + port_offset + idx, p))
             else:
                 _record_outcome(p, None)
 
@@ -379,8 +528,8 @@ async def test_batch(
                 await sb.async_stop()
                 if len(valid_pairs) > 1:
                     mid = len(valid_pairs) // 2
-                    await _run_sb_chunk([p for _, p in valid_pairs[:mid]])
-                    await _run_sb_chunk([p for _, p in valid_pairs[mid:]])
+                    await _run_sb_chunk([p for _, p in valid_pairs[:mid]], port_offset)
+                    await _run_sb_chunk([p for _, p in valid_pairs[mid:]], port_offset)
                 else:
                     _record_outcome(valid_pairs[0][1], None)
                 return
@@ -404,6 +553,9 @@ async def test_batch(
                             clean_check=clean_check,
                             udp_check=udp_check,
                             min_score=min_score,
+                            gt_login_check=gt_login_check,
+                            skip_ip_api=skip_ip_api,
+                            blocked_ips=blocked_ips,
                         ),
                         timeout=overall_step_timeout,
                     )
@@ -416,9 +568,10 @@ async def test_batch(
                 return_exceptions=True,
             )
         finally:
-            await sb.async_stop()
+            await asyncio.shield(sb.async_stop())
 
-    async def _sb_chunk_worker():
+    async def _sb_chunk_worker(worker_idx: int):
+        port_offset = worker_idx * 25
         while not stop_flag[0]:
             chunk: List[Dict[str, Any]] = []
             try:
@@ -442,20 +595,20 @@ async def test_batch(
                         break
                     await asyncio.sleep(0.02)
 
-            await _run_sb_chunk(chunk)
+            await _run_sb_chunk(chunk, port_offset)
 
     tcp_tasks = [asyncio.create_task(_tcp_worker()) for _ in range(num_tcp_workers)]
-    sb_tasks = [asyncio.create_task(_sb_chunk_worker())]
+    sb_tasks = [asyncio.create_task(_sb_chunk_worker(i)) for i in range(num_sb_workers)]
     all_tasks = tcp_tasks + sb_tasks
     try:
         await asyncio.wait_for(asyncio.gather(*all_tasks, return_exceptions=True), timeout=batch_timeout)
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         stop_flag[0] = True
         for t in all_tasks:
             if not t.done():
                 t.cancel()
         await asyncio.shield(asyncio.gather(*all_tasks, return_exceptions=True))
-        if not isinstance(sys.exc_info()[1], asyncio.TimeoutError):
+        if not isinstance(exc, asyncio.TimeoutError):
             raise
 
     # Sort residential first, then lowest latency
@@ -464,7 +617,6 @@ async def test_batch(
 
 
 if __name__ == "__main__":
-    import sys
     sys.path.insert(0, ".")
 
     async def main():

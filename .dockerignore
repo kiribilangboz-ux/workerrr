@@ -9,4 +9,6 @@ scratch
 gt_pool.json
 pool.json
 blacklist.json
+gt_login_pool.json
+gt_blacklist.json
 *.bak
