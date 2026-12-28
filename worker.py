@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import time
+import random
 import asyncio
 import hashlib
 from typing import List, Dict, Any, Optional
@@ -44,6 +45,7 @@ SKIP_IP_API = os.environ.get("SKIP_IP_API", "false").lower() in ("true", "1", "y
 KEEP_RAW_URI = os.environ.get("KEEP_RAW_URI", "false").lower() in ("true", "1", "yes")
 ON_DEMAND = os.environ.get("ON_DEMAND", "true").lower() in ("true", "1", "yes")
 ACTIVE_CLIENT_TTL = int(os.environ.get("ACTIVE_CLIENT_TTL", "900"))  # 15 min idle -> pause scans
+RUN_SHUFFLE_SEED = random.randint(1, 2_000_000_000)  # Fresh random order on every worker boot
 
 # ── Global State ─────────────────────────────────────────────────────────────
 WORKING_POOL: List[Dict[str, Any]] = []
@@ -112,6 +114,26 @@ def _log(msg: str):
 
 def _proxy_sharding_key(p: Dict[str, Any]) -> str:
     return f"{p.get('server','')}:{p.get('server_port',0)}:{p.get('uuid', p.get('password',''))}"
+
+
+def _dedupe_pool_by_ip(items: List[Dict[str, Any]], max_size: int) -> List[Dict[str, Any]]:
+    """Keep at most 1 proxy per exit_ip (highest clean_score, lowest latency)."""
+    sorted_items = sorted(items, key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+    out: List[Dict[str, Any]] = []
+    seen_keys = set()
+    seen_ips = set()
+    for p in sorted_items:
+        k = _proxy_sharding_key(p)
+        ip = str(p.get("exit_ip", "") or "").strip()
+        if k in seen_keys or (ip and ip in seen_ips):
+            continue
+        seen_keys.add(k)
+        if ip:
+            seen_ips.add(ip)
+        out.append(p)
+        if len(out) >= max_size:
+            break
+    return out
 
 
 def _belongs_to_worker(p: Dict[str, Any], worker_id: int, total_workers: int) -> bool:
@@ -193,7 +215,7 @@ async def run_scan_cycle():
             STATE["status"] = "idle"
             return
 
-        # Skip nodes already alive in WORKING_POOL and slice up to MAX_CANDIDATES_PER_CYCLE
+        # Skip nodes already alive in WORKING_POOL, shuffle cleanly per boot, and keep target priority first
         async with POOL_LOCK:
             active_keys = {_proxy_sharding_key(x) for x in WORKING_POOL}
         target_set = set(TARGET_REGIONS) if TARGET_REGIONS else None
@@ -201,7 +223,10 @@ async def run_scan_cycle():
         if not candidates:
             candidates = list(sharded_proxies)
         sharded_proxies.clear()
-        candidates.sort(key=lambda p: (-proxy_priority(p, target_set), _proxy_sharding_key(p)))
+        candidates.sort(key=_proxy_sharding_key)
+        random.Random(RUN_SHUFFLE_SEED).shuffle(candidates)
+        if target_set:
+            candidates.sort(key=lambda p: -proxy_priority(p, target_set))
 
         num_candidates = len(candidates)
         offset = STATE["scan_offset"] % num_candidates
@@ -232,16 +257,13 @@ async def run_scan_cycle():
                 if not KEEP_RAW_URI:
                     res.pop("raw_uri", None)
                 res["outbound"] = build_outbound(res)
-                k = _proxy_sharding_key(res)
-                if not any(_proxy_sharding_key(x) == k for x in WORKING_POOL):
-                    WORKING_POOL.append(res)
-                    WORKING_POOL.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
-                    if len(WORKING_POOL) > MAX_POOL_SIZE:
-                        WORKING_POOL.pop()
-                    _recompute_pool_stats()
+                merged_live = _dedupe_pool_by_ip(WORKING_POOL + [res], MAX_POOL_SIZE)
+                WORKING_POOL.clear()
+                WORKING_POOL.extend(merged_live)
+                _recompute_pool_stats()
 
             if checked % 500 == 0 or checked == total:
-                _log(f"Testing progress: {checked}/{total} checked. (Pool: {len(WORKING_POOL)} clean nodes)")
+                _log(f"Testing progress: {checked}/{total} checked. (Pool: {len(WORKING_POOL)} unique clean IPs)")
 
         try:
             tested_results = await asyncio.wait_for(
@@ -289,17 +311,11 @@ async def run_scan_cycle():
         for item in tested_results:
             item["outbound"] = build_outbound(item)
 
-        # 8. Merge into working pool and sort (highest CleanIP score desc, lowest latency asc)
+        # 8. Merge into working pool, keeping max 1 config per exit_ip (highest CleanIP score, lowest latency)
         async with POOL_LOCK:
-            existing_map = {_proxy_sharding_key(p): p for p in WORKING_POOL}
-            for p in tested_results:
-                existing_map[_proxy_sharding_key(p)] = p
-
-            # Sort best first
-            merged = list(existing_map.values())
-            merged.sort(key=lambda x: (-x.get("clean_score", 0), x.get("latency", 9999)))
+            merged = _dedupe_pool_by_ip(WORKING_POOL + tested_results, MAX_POOL_SIZE)
             WORKING_POOL.clear()
-            WORKING_POOL.extend(merged[:MAX_POOL_SIZE])
+            WORKING_POOL.extend(merged)
             _recompute_pool_stats()
 
             # Save snapshot to pool.json
